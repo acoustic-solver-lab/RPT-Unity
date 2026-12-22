@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Unity 2D 战术雷达与遥测回放（Emergent QA Loop）</title>
+<style>
+  :root {
+    --bg: #0b1018;
+    --panel: #131b27;
+    --border: #243247;
+    --text: #e2e8f0;
+    --muted: #8aa0bc;
+    --accent: #38bdf8;
+    --player: #22c55e;
+    --npc: #f59e0b;
+    --err: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  header h1 { font-size: 15px; font-weight: 600; color: var(--accent); margin-right: 6px; }
+  button, select, label.btn {
+    background: #1d2a3d;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover, label.btn:hover { background: #263852; border-color: var(--accent); }
+  button.active { background: #0ea5e9; color: #05111d; font-weight: 600; }
+  button.danger { border-color: #7f1d1d; color: #fca5a5; }
+  input[type="file"] { display: none; }
+  .pill {
+    font-size: 12px;
+    color: var(--muted);
+    background: #0f1621;
+    border: 1px solid var(--border);
+    padding: 4px 8px;
+    border-radius: 999px;
+  }
+  .main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 350px;
+    min-height: 0;
+  }
+  .canvas-wrap {
+    position: relative;
+    background: radial-gradient(circle at center, #111b2a 0%, #090e16 100%);
+    overflow: hidden;
+  }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .hud-overlay {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    background: rgba(11, 16, 24, 0.86);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+    line-height: 1.65;
+    pointer-events: none;
+  }
+  .sidebar {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .sec-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: #101722;
+  }
+  .list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .item {
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-bottom: 6px;
+    background: #0f1621;
+  }
+  .item.err { border-color: #7f1d1d; background: #1f1115; cursor: pointer; }
+  .item.note { border-color: #0369a1; background: #0c1d2e; cursor: pointer; }
+  .item pre {
+    margin-top: 4px;
+    font-size: 11px;
+    color: #fca5a5;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 90px;
+    overflow-y: auto;
+  }
+  footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+  #scrubber { flex: 1; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎯 Unity 2D 战术雷达回放</h1>
+  <label class="btn">载入 emergent_trace.jsonl<input id="fileInput" type="file" accept=".jsonl,.json,.txt" /></label>
+  <button id="btnLive">实时轮询 (18899)</button>
+  <button id="btnFollow">镜头跟随主角</button>
+  <button id="btnFit">聚焦主角区域</button>
+  <button id="btnJumpErr" class="danger">跳到报错帧</button>
+  <button id="btnJumpFreeze" class="danger">跳到卡死帧</button>
+  <span id="statusPill" class="pill">准备载入遥测轨迹…</span>
+</header>
+
+<div class="main">
+  <div class="canvas-wrap" id="dropZone">
+    <canvas id="radar"></canvas>
+    <div class="hud-overlay">
+      <div>场景: <b id="hudScene">-</b> | 阶段: <b id="hudPhase">-</b> | 帧号: <b id="hudFrame">0</b> | FPS: <b id="hudFps">0</b></div>
+      <div>主角: <b id="hudPlayer">-</b> | 武器: <b id="hudWeapon">-</b> | 弹药: <b id="hudAmmo">0</b> | 击倒: <b id="hudKills">0</b> | 状态: <b id="hudHact">自由</b></div>
+      <div>状态: <b id="hudRestraint">None</b> | 计时: <b id="hudBomb">0s</b> | 场内NPC: <b id="hudNpcs">0</b> | 时间: <b id="hudTime">-</b></div>
+    </div>
+  </div>
+  <aside class="sidebar">
+    <div class="sec-title">AI 决策气泡 &amp; C# 异常事件</div>
+    <div class="list" id="eventList">
+      <div class="muted">等待载入 Unity 遥测实录 (emergent_trace.jsonl)…</div>
+    </div>
+  </aside>
+</div>
+
+<footer>
+  <button id="btnPlay">播放</button>
+  <select id="speedSel">
+    <option value="1">1x</option>
+    <option value="2" selected>2x</option>
+    <option value="4">4x</option>
+  </select>
+  <input id="scrubber" type="range" min="0" max="0" value="0" />
+  <span id="frameLabel" class="pill">0 / 0</span>
+</footer>
+
+<script>
+(() => {
+  const canvas = document.getElementById('radar');
+  const ctx = canvas.getContext('2d');
+  const fileInput = document.getElementById('fileInput');
+  const dropZone = document.getElementById('dropZone');
+  const btnLive = document.getElementById('btnLive');
+  const btnFollow = document.getElementById('btnFollow');
+  const btnFit = document.getElementById('btnFit');
+  const btnPlay = document.getElementById('btnPlay');
+  const btnJumpErr = document.getElementById('btnJumpErr');
+  const btnJumpFreeze = document.getElementById('btnJumpFreeze');
+  const speedSel = document.getElementById('speedSel');
+  const scrubber = document.getElementById('scrubber');
+  const statusPill = document.getElementById('statusPill');
+  const frameLabel = document.getElementById('frameLabel');
+  const eventList = document.getElementById('eventList');
+
+  let frames = [];
+  let idx = 0;
+  let playing = false;
+  let followPlayer = false;
+  let lastEventSig = '';
+  let liveTimer = null;
+  let playTimer = null;
+
+  let camX = 0, camZ = 0, scale = 12;
+  let dragging = false, lastMX = 0, lastMY = 0;
+
+  function resize() {
+    const r = canvas.parentElement.getBoundingClientRect();
+    canvas.width = Math.max(300, Math.floor(r.width * devicePixelRatio));
+    canvas.height = Math.max(200, Math.floor(r.height * devicePixelRatio));
+    draw();
+  }
+  window.addEventListener('resize', resize);
+
+  function worldToScreen(wx, wz) {
+    const cx = canvas.width * 0.5;
+    const cy = canvas.height * 0.5;
+    return [cx + (wx - camX) * scale * devicePixelRatio, cy - (wz - camZ) * scale * devicePixelRatio];
+  }
+
+  function autoFit() {
+    const playerPts = [];
+    for (const f of frames) {
+      if (f.player) playerPts.push([f.player.x, f.player.z]);
+    }
+    const pts = [...playerPts];
+    const ref = playerPts.length ? playerPts[0] : null;
+    if (ref) {
+      for (const f of frames) {
+        if (!f.npcs) continue;
+        for (const n of f.npcs) {
+          if (Math.hypot(n.x - ref[0], n.z - ref[1]) <= 70) pts.push([n.x, n.z]);
+        }
+      }
+    }
+    if (!pts.length) return;
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const [x, z] of pts) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    camX = ref ? ref[0] : (minX + maxX) * 0.5;
+    camZ = ref ? ref[1] : (minZ + maxZ) * 0.5;
+    const spanX = Math.max(24, Math.min(90, maxX - minX + 16));
+    const spanZ = Math.max(24, Math.min(90, maxZ - minZ + 16));
+    const w = canvas.width / devicePixelRatio;
+    const h = canvas.height / devicePixelRatio;
+    scale = Math.max(6, Math.min(28, Math.min(w / spanX, h / spanZ) * 0.85));
+    draw();
+  }
+
+  function parseJsonl(text) {
+    const out = [];
+    for (const line of text.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      try { out.push(JSON.parse(t)); } catch {}
+    }
+    return out;
+  }
+
+  function loadFrames(arr, keepEnd = false) {
+    frames = arr;
+    scrubber.max = Math.max(0, frames.length - 1);
+    idx = keepEnd ? Math.max(0, frames.length - 1) : 0;
+    scrubber.value = idx;
+    rebuildEventList();
+    if (!keepEnd && frames.length) autoFit();
+    draw();
+  }
+
+  function rebuildEventList() {
+    let sig = '';
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      if (f.errors && f.errors.length) sig += `E${i}:${f.errors.length};`;
+      if (f.notes && f.notes.length) sig += `N${i}:${f.notes.length};`;
+    }
+    if (sig === lastEventSig && eventList.childElementCount > 0) return;
+    lastEventSig = sig;
+    eventList.innerHTML = '';
+    let count = 0;
+    frames.forEach((f, i) => {
+      if (f.errors && f.errors.length) {
+        for (const e of f.errors) {
+          count++;
+          const div = document.createElement('div');
+          div.className = 'item err';
+          div.innerHTML = `<b>[报错 #${i}] ${escapeHtml(e.type)}</b><div class="muted">${escapeHtml(f.ts)} | frame ${f.frameCount}</div><div>${escapeHtml(e.message)}</div>${e.stack ? `<pre>${escapeHtml(e.stack)}</pre>` : ''}`;
+          div.onclick = () => { idx = i; scrubber.value = i; draw(); };
+          eventList.appendChild(div);
+        }
+      }
+      if (f.notes && f.notes.length) {
+        for (const n of f.notes) {
+          count++;
+          const div = document.createElement('div');
+          div.className = 'item note';
+          div.innerHTML = `<b>[决策 #${i}]</b> <span class="muted">${escapeHtml(f.ts)}</span><div>${escapeHtml(n)}</div>`;
+          div.onclick = () => { idx = i; scrubber.value = i; draw(); };
+          eventList.appendChild(div);
+        }
+      }
+    });
+    if (!count) {
+      eventList.innerHTML = '<div class="muted">当前实录无报错与决策气泡（共 ' + frames.length + ' 帧）。</div>';
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const step = 5;
+    const halfW = (canvas.width / devicePixelRatio) / (2 * scale);
+    const halfH = (canvas.height / devicePixelRatio) / (2 * scale);
+    const startX = Math.floor((camX - halfW) / step) * step;
+    const endX = Math.ceil((camX + halfW) / step) * step;
+    const startZ = Math.floor((camZ - halfH) / step) * step;
+    const endZ = Math.ceil((camZ + halfH) / step) * step;
+
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.09)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = startX; x <= endX; x += step) {
+      const [sx] = worldToScreen(x, 0);
+      ctx.moveTo(sx, 0); ctx.lineTo(sx, canvas.height);
+    }
+    for (let z = startZ; z <= endZ; z += step) {
+      const [, sy] = worldToScreen(0, z);
+      ctx.moveTo(0, sy); ctx.lineTo(canvas.width, sy);
+    }
+    ctx.stroke();
+
+    frameLabel.textContent = `${frames.length ? idx + 1 : 0} / ${frames.length}`;
+    if (!frames.length) return;
+
+    const f = frames[Math.min(idx, frames.length - 1)];
+    if (followPlayer && f.player) {
+      camX = f.player.x;
+      camZ = f.player.z;
+    }
+    document.getElementById('hudScene').textContent = f.scene || '-';
+    document.getElementById('hudPhase').textContent = f.phase || '-';
+    document.getElementById('hudFrame').textContent = f.frameCount ?? 0;
+    document.getElementById('hudFps').textContent = f.fps ?? 0;
+    document.getElementById('hudAmmo').textContent = f.ammo ?? 0;
+    document.getElementById('hudWeapon').textContent = f.weaponEquipped ? '持枪' : '空手';
+    document.getElementById('hudKills').textContent = f.outdoorQuota ? `${f.kills ?? 0}/${f.outdoorQuota}` : (f.kills ?? 0);
+    document.getElementById('hudHact').textContent = f.inHAct ? '被抓/H中!' : '自由';
+    document.getElementById('hudHact').style.color = f.inHAct ? '#ef4444' : '#22c55e';
+    document.getElementById('hudRestraint').textContent = f.restraints || 'None';
+    document.getElementById('hudBomb').textContent = (f.bombTimer || 0) > 0 ? `${f.bombTimer}s` : '0s';
+    document.getElementById('hudTime').textContent = (f.ts || '').split('T')[1] || '-';
+    document.getElementById('hudNpcs').textContent = (f.npcs || []).length;
+    document.getElementById('hudPlayer').textContent = f.player ? `(${f.player.x}, ${f.player.z})` : 'N/A';
+
+    // Player trail
+    ctx.strokeStyle = 'rgba(34, 197, 94, 0.6)';
+    ctx.lineWidth = 2 * devicePixelRatio;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i <= idx; i++) {
+      const p = frames[i].player;
+      if (!p) continue;
+      const [sx, sy] = worldToScreen(p.x, p.z);
+      if (!started) { ctx.moveTo(sx, sy); started = true; }
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.stroke();
+
+    // Error markers
+    for (let i = 0; i < frames.length; i++) {
+      const fr = frames[i];
+      if (fr.errors && fr.errors.length && fr.player) {
+        const [sx, sy] = worldToScreen(fr.player.x, fr.player.z);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.88)';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 7 * devicePixelRatio, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // NPCs + vision cones
+    if (f.npcs) {
+      for (const n of f.npcs) {
+        const [sx, sy] = worldToScreen(n.x, n.z);
+        if (n.knockedDown) {
+          ctx.strokeStyle = '#94a3b8';
+          ctx.lineWidth = 2 * devicePixelRatio;
+          const s = 4 * devicePixelRatio;
+          ctx.beginPath();
+          ctx.moveTo(sx - s, sy - s); ctx.lineTo(sx + s, sy + s);
+          ctx.moveTo(sx + s, sy - s); ctx.lineTo(sx - s, sy + s);
+          ctx.stroke();
+          continue;
+        }
+        const rad = (n.yaw - 90) * Math.PI / 180;
+        const fov = 35 * Math.PI / 180;
+        const coneLen = 6 * scale * devicePixelRatio;
+        const isVillain = !!n.isVillain;
+        const isAlert = /chase|attack|alert|pursuit/i.test(n.state || '');
+
+        ctx.fillStyle = isVillain ? 'rgba(236, 72, 153, 0.22)' : (isAlert ? 'rgba(239, 68, 68, 0.22)' : 'rgba(245, 158, 11, 0.12)');
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.arc(sx, sy, coneLen, rad - fov, rad + fov);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = isVillain ? '#ec4899' : (isAlert ? '#ef4444' : '#f59e0b');
+        ctx.beginPath();
+        ctx.arc(sx, sy, (isVillain ? 5.5 : 4.0) * devicePixelRatio, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Fire line
+    if (f.fireLine) {
+      const [x1, y1] = worldToScreen(f.fireLine.x1, f.fireLine.z1);
+      const [x2, y2] = worldToScreen(f.fireLine.x2, f.fireLine.z2);
+      ctx.strokeStyle = f.fireLine.hit ? '#22d3ee' : '#fb923c';
+      ctx.lineWidth = (f.fireLine.hit ? 3.5 : 2) * devicePixelRatio;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+
+    // Player + heading + thought bubble
+    if (f.player) {
+      const [sx, sy] = worldToScreen(f.player.x, f.player.z);
+      const rad = (f.player.yaw - 90) * Math.PI / 180;
+
+      if (f.inHAct) {
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 3 * devicePixelRatio;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 13 * devicePixelRatio, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = '#22c55e';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 6.5 * devicePixelRatio, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#dcfce7';
+      ctx.lineWidth = 2 * devicePixelRatio;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + Math.cos(rad) * 16 * devicePixelRatio, sy + Math.sin(rad) * 16 * devicePixelRatio);
+      ctx.stroke();
+
+      let recentNote = null;
+      for (let k = idx; k >= Math.max(0, idx - 12); k--) {
+        const fr = frames[k];
+        if (fr && fr.notes && fr.notes.length) {
+          recentNote = fr.notes[fr.notes.length - 1];
+          break;
+        }
+      }
+      if (recentNote) {
+        const txt = recentNote;
+        ctx.font = `${12 * devicePixelRatio}px sans-serif`;
+        const tw = ctx.measureText(txt).width + 14 * devicePixelRatio;
+        const th = 22 * devicePixelRatio;
+        ctx.fillStyle = 'rgba(14, 165, 233, 0.92)';
+        ctx.fillRect(sx + 10 * devicePixelRatio, sy - th - 6 * devicePixelRatio, tw, th);
+        ctx.fillStyle = '#04121f';
+        ctx.fillText(txt, sx + 17 * devicePixelRatio, sy - 12 * devicePixelRatio);
+      }
+    }
+  }
+
+  scrubber.oninput = () => { idx = Number(scrubber.value); draw(); };
+  btnFit.onclick = autoFit;
+  btnFollow.onclick = () => {
+    followPlayer = !followPlayer;
+    btnFollow.classList.toggle('active', followPlayer);
+    draw();
+  };
+
+  btnPlay.onclick = () => {
+    if (!frames.length) {
+      statusPill.textContent = '尚未载入录像！请载入 emergent_trace.jsonl';
+      return;
+    }
+    if (liveTimer) {
+      clearInterval(liveTimer);
+      liveTimer = null;
+      btnLive.classList.remove('active');
+    }
+    playing = !playing;
+    btnPlay.textContent = playing ? '暂停' : '播放';
+    if (playTimer) clearInterval(playTimer);
+    if (playing) {
+      playTimer = setInterval(() => {
+        if (!frames.length) return;
+        idx = (idx + 1) % frames.length;
+        scrubber.value = idx;
+        draw();
+      }, 250 / Number(speedSel.value));
+    }
+  };
+  speedSel.onchange = () => { if (playing) { btnPlay.click(); btnPlay.click(); } };
+
+  btnJumpErr.onclick = () => {
+    const i = frames.findIndex(f => f.errors && f.errors.length);
+    if (i >= 0) { idx = i; scrubber.value = i; draw(); }
+    else statusPill.textContent = '当前实录无报错帧';
+  };
+
+  btnJumpFreeze.onclick = () => {
+    for (let i = 1; i < frames.length; i++) {
+      if (frames[i].frameCount === frames[i - 1].frameCount) {
+        idx = i; scrubber.value = i; draw();
+        statusPill.textContent = `定位到停滞帧 #${i} (frame=${frames[i].frameCount})`;
+        return;
+      }
+    }
+    statusPill.textContent = '未发现 frameCount 停滞帧';
+  };
+
+  btnLive.onclick = () => {
+    if (liveTimer) {
+      clearInterval(liveTimer);
+      liveTimer = null;
+      btnLive.classList.remove('active');
+      statusPill.textContent = '已停止实时轮询';
+      return;
+    }
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+      playing = false;
+      btnPlay.textContent = '播放';
+    }
+    btnLive.classList.add('active');
+    let lastLiveFrame = -1;
+    const poll = async () => {
+      try {
+        const res = await fetch('http://127.0.0.1:18899/trace/tail?n=400');
+        const arr = await res.json();
+        const latestFc = arr.length ? arr[arr.length - 1].frameCount : -1;
+        if (latestFc === lastLiveFrame && arr.length === frames.length) return;
+        lastLiveFrame = latestFc;
+        const firstLoad = frames.length === 0 && arr.length > 0;
+        loadFrames(arr, !firstLoad);
+        if (firstLoad) autoFit();
+        statusPill.textContent = `实时连接 18899：${arr.length} 帧`;
+      } catch {
+        statusPill.textContent = '等待 127.0.0.1:18899 启动…';
+      }
+    };
+    poll();
+    liveTimer = setInterval(poll, 500);
+  };
+
+  fileInput.onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    const arr = parseJsonl(await f.text());
+    loadFrames(arr, false);
+    statusPill.textContent = `已载入 ${f.name}（${arr.length} 帧）`;
+  };
+
+  dropZone.ondragover = (e) => e.preventDefault();
+  dropZone.ondrop = async (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer.files[0];
+    if (!f) return;
+    const arr = parseJsonl(await f.text());
+    loadFrames(arr, false);
+    statusPill.textContent = `已载入 ${f.name}（${arr.length} 帧）`;
+  };
+
+  canvas.onmousedown = (e) => { dragging = true; lastMX = e.clientX; lastMY = e.clientY; };
+  window.onmouseup = () => { dragging = false; };
+  window.onmousemove = (e) => {
+    if (!dragging) return;
+    camX -= (e.clientX - lastMX) / scale;
+    camZ += (e.clientY - lastMY) / scale;
+    lastMX = e.clientX; lastMY = e.clientY;
+    draw();
+  };
+  canvas.onwheel = (e) => {
+    e.preventDefault();
+    scale = Math.max(1.5, Math.min(60, scale * (e.deltaY < 0 ? 1.12 : 0.89)));
+    draw();
+  };
+
+  resize();
+
+  // Auto-load ?run=<run_id> when launched from Emergent QA Dashboard!
+  const params = new URLSearchParams(location.search);
+  const runId = params.get('run');
+  if (runId) {
+    statusPill.textContent = `正在加载批次 ${runId} 的遥测轨迹…`;
+    fetch(`/runs/${encodeURIComponent(runId)}/emergent_trace.jsonl`)
+      .then(r => {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .then(txt => {
+        const arr = parseJsonl(txt);
+        loadFrames(arr, false);
+        statusPill.textContent = `已载入 ${runId}（${arr.length} 帧）— 点击左下角「播放」`;
+      })
+      .catch(err => {
+        statusPill.textContent = `加载失败 (${err.message})，可手动载入 .jsonl 或点击「实时轮询」`;
+      });
+  } else {
+    statusPill.textContent = '请载入 emergent_trace.jsonl 或点击「实时轮询 (18899)」';
+  }
+})();
+</script>
+</body>
+</html>

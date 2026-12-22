@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.env
+runs/
+memory/
+*.mp4
+*.webm
+*.zip
+*.log

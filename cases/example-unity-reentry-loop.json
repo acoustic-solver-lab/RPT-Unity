@@ -1,0 +1,36 @@
+{
+  "name": "Example Unity Repeat Map Re-Entry Regression (0-Token)",
+  "target_type": "unity",
+  "exe": "",
+  "scene": "SceneA",
+  "width": 1280,
+  "height": 720,
+  "timescale": 1.5,
+  "steps": [
+    {
+      "cmd": "wait",
+      "seconds": 2.0,
+      "thought": "第 1 次进入 SceneA：采集基线 Canvas 与角色状态"
+    },
+    {
+      "cmd": "goto",
+      "scene": "SceneB",
+      "thought": "切换至 SceneB：检查旧场景 HUD/Canvas 是否干净隐藏或销毁"
+    },
+    {
+      "cmd": "wait",
+      "seconds": 1.5,
+      "thought": "验证 SceneB 无遗留覆盖层与 MissingReferenceException"
+    },
+    {
+      "cmd": "goto",
+      "scene": "SceneA",
+      "thought": "第 2 次重入 SceneA：排查重复 Canvas、状态泄漏与卡死"
+    },
+    {
+      "cmd": "wait",
+      "seconds": 2.0,
+      "thought": "确认第 2 次进图渲染与遥测零异常"
+    }
+  ]
+}

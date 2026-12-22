@@ -1,0 +1,31 @@
+{
+  "name": "Example Unity 0-Token Smoke Replay",
+  "target_type": "unity",
+  "exe": "",
+  "scene": "MainScene",
+  "width": 1280,
+  "height": 720,
+  "timescale": 1.5,
+  "steps": [
+    {
+      "cmd": "wait",
+      "seconds": 2.0,
+      "thought": "等待主场景加载完成并确认初始帧率与 HUD 正常渲染"
+    },
+    {
+      "cmd": "moveto",
+      "x": 10.0,
+      "z": 10.0,
+      "thought": "移动至坐标 (10, 10) 检查 NavMesh 寻路与 3D 物理碰撞"
+    },
+    {
+      "cmd": "interact",
+      "thought": "触发附近交互物并确认无 C# 异常报错"
+    },
+    {
+      "cmd": "wait",
+      "seconds": 1.5,
+      "thought": "等待状态稳定并验证零运行时报错"
+    }
+  ]
+}
