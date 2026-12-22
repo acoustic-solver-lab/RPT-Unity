@@ -51,9 +51,9 @@ This ensures `http://127.0.0.1:39899` is alive and syncs the latest compiled gam
 
 Spawn an isolated subagent (`Role: "QuestPool Scout"`) assigned to Slot 1 (`--port 39892 --slot 1`):
 
-1. Start `unity_solo.py` as a background daemon (`1280x720` recommended so text & UI layout are razor-sharp):
+1. Start `unity_solo.py` as a background daemon (`1920x1080` full-HD default so text & UI layout match real desktop screens):
    ```powershell
-   py -3 "<ENGINE_DIR>\scripts\unity_solo.py" --port 39892 --slot 1 --name scout-r1 --exe "$env:QUESTPOOL_UNITY_EXE" --width 1280 --height 720 --timescale 1.2
+   py -3 "<ENGINE_DIR>\scripts\unity_solo.py" --port 39892 --slot 1 --name scout-r1 --exe "$env:QUESTPOOL_UNITY_EXE" --width 1920 --height 1080 --timescale 1.2
    ```
    Wait until `solo_ctl.py wait-solo --port 39892` returns `"ok": true`.
 
@@ -97,7 +97,7 @@ Process tickets serially per repository to avoid Git/DLL collisions. Spawn a sub
 
 Spawn a **brand-new** subagent (`Role: "QuestPool Inquisitor"`) on Slot 2 (`--port 39893 --slot 2`) — pass ONLY the original ticket metadata & screenshot, NOT the Hunter's internal reasoning:
 
-1. Start `unity_solo.py --port 39893 --slot 2 --name verify-<BUG_ID> --width 1280 --height 720 ...`.
+1. Start `unity_solo.py --port 39893 --slot 2 --name verify-<BUG_ID> --width 1920 --height 1080 ...`.
 2. Actively reproduce the exact defect scenario and inspect both the **original `bug_XX.png`** and the **new live screenshot** via `read_file`.
 3. Render a strict verdict pinned to your exact inspected PNG:
    ```powershell

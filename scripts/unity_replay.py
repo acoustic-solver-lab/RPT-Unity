@@ -52,8 +52,8 @@ def run_replay(args):
 
     # Merge case defaults with CLI overrides (CLI explicit ports take priority for multi-slot pool!)
     args.exe = args.exe or case_data.get("exe") or DEFAULT_UNITY_EXE
-    args.width = args.width or int(case_data.get("width", 960))
-    args.height = args.height or int(case_data.get("height", 540))
+    args.width = args.width or int(case_data.get("width", 1920))
+    args.height = args.height or int(case_data.get("height", 1080))
     args.timescale = args.timescale if args.timescale > 0 else float(case_data.get("timescale", 1.8))
     if args.emergent_port <= 0:
         args.emergent_port = int(case_data.get("emergent_port", 18899))

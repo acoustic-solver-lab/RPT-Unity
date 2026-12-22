@@ -3,8 +3,8 @@
   "target_type": "unity",
   "exe": "",
   "scene": "MainScene",
-  "width": 1280,
-  "height": 720,
+  "width": 1920,
+  "height": 1080,
   "timescale": 1.5,
   "steps": [
     {

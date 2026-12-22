@@ -727,8 +727,8 @@ def start_unity_emergent(body: dict):
     goal = str(body.get("goal") or "按真实玩法规则自主探索，排查 3D 卡模、镜头遮挡、战斗判定与 C# 异常").strip()
     max_steps = int(body.get("max_steps", 15))
     duration_minutes = float(body.get("duration_minutes", 0.0))
-    width = int(body.get("width", 960))
-    height = int(body.get("height", 540))
+    width = int(body.get("width", 1920))
+    height = int(body.get("height", 1080))
     timescale = float(body.get("timescale", 1.5))
     emg_port = int(body.get("emergent_port", 18899))
     dev_port = int(body.get("dev_port", 18420))
@@ -927,8 +927,8 @@ HTML_PAGE = r"""<!doctype html>
         </div>
         <div class="btns">
           <select id="uRes">
-            <option value="1280x720" selected>录屏 1280x720 (720P高清 · 推荐默认)</option>
-            <option value="1920x1080">录屏 1920x1080 (1080P原画)</option>
+            <option value="1920x1080" selected>录屏 1920x1080 (1080P 大屏原画 · 默认)</option>
+            <option value="1280x720">录屏 1280x720 (720P 高清)</option>
             <option value="960x540">录屏 960x540 (轻量快速)</option>
           </select>
           <select id="uScale">
@@ -1175,7 +1175,7 @@ function applyUnityPreset() {
 async function runUnityEmergent(headless) {
   const bVal = document.getElementById('uBudget').value || 'steps:12';
   const [bKind, bNum] = bVal.split(':');
-  const [w, h] = (document.getElementById('uRes').value || '960x540').split('x').map(Number);
+  const [w, h] = (document.getElementById('uRes').value || '1920x1080').split('x').map(Number);
   const ports = (document.getElementById('uPorts').value || '18899,18420,18998').split(',').map(x => Number(x.trim()) || 0);
   const res = await api('/api/unity/emergent', {
     method: 'POST',
@@ -1186,8 +1186,8 @@ async function runUnityEmergent(headless) {
       model: document.getElementById('uModel').value.trim(),
       max_steps: bKind === 'steps' ? Number(bNum) : 999,
       duration_minutes: bKind === 'time' ? Number(bNum) : 0,
-      width: w || 960,
-      height: h || 540,
+      width: w || 1920,
+      height: h || 1080,
       timescale: Number(document.getElementById('uScale').value || 1.5),
       emergent_port: ports[0] || 18899,
       dev_port: ports[1] || 18420,
