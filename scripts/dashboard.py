@@ -2142,9 +2142,10 @@ async function copyDshDesktopPrompt() {
   const prompt = `请你作为本仓库（${repo}）的常驻 QA 闭环修复工程师，循环执行以下流程：
 1. 调用 GET http://127.0.0.1:39900/api/bugs/next?repo=${encodeURIComponent(repo)} 领取下一条待修复工单（如果返回 has_bug=false，等待 15 秒后再查，直到有新工单）。
 2. 领到工单后，先核实截图与复现路径，在当前仓库按规范定位并修复该缺陷，构建测试并部署到候选环境。
-3. 修复部署完成后，执行回调通知 QA 自动开浏览器验收：
+3. 修复部署完成后，仅调用 notify-fixed 回调把工单置为 VERIFYING，交接给独立的 QA 轮询值守（方式三）复测：
    Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:39900/api/bugs/notify-fixed' -ContentType 'application/json; charset=utf-8' -Body (@{id='<工单ID>'; summary='已完成修复并部署'} | ConvertTo-Json)
-4. 立刻继续第 1 步领取下一条工单（如果自动验收未通过，工单会自动重新回到 STILL_BROKEN 队列并带上打回原因，你继续修即可）。`;
+   （硬约定：严禁研发侧自己调用 /api/bugs/verify-result 或 verify 自批通过，也严禁传 auto_verify=true 触发内置 browser-use 抢验，验收权完全留给独立 QA 值守会话。）
+4. 回调后立刻继续第 1 步领取下一条工单（若独立 QA 复测未通过，工单会回到 STILL_BROKEN 并附带打回原因重新入队，继续修即可；连续 15 分钟无新工单即收尾结束）。`;
   try {
     await navigator.clipboard.writeText(prompt);
     alert('已复制！粘贴进任意本地 Coding Agent 会话即可循环领单修复并触发自动复测。');
