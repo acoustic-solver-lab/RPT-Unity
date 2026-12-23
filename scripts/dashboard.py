@@ -792,16 +792,100 @@ def trigger_bug_verify(bug_id: str, fix_summary: str = "", model: str = "", user
     return ok, msg
 
 
-def handle_verify_result(bug_id: str, fixed: bool, evidence: str, remaining_issue: str):
+def _extract_png_from_text(text: str) -> str:
+    if not text:
+        return ""
+    m = re.search(r'([A-Za-z]:\\[^\s"\'<>|]+?\.png|/[^\s"\'<>|]+?\.png)', text, re.IGNORECASE)
+    if m and Path(m.group(1)).is_file():
+        return m.group(1)
+    return ""
+
+
+def handle_verify_result(
+    bug_id: str,
+    fixed: bool,
+    evidence: str,
+    remaining_issue: str,
+    verify_screenshot: str = "",
+    verify_url: str = "",
+):
     items = load_bugs()
     bug = next((b for b in items if b.get("id") == bug_id), None)
     if not bug:
         return False, "bug not found"
     if fixed:
+        # === 反摆烂 5 道服务端硬门禁（任一条不过直接拒绝 FIXED）===
+        orig_shot = str(bug.get("screenshot") or "").strip()
+        orig_url = str(bug.get("url") or "").strip()
+        v_shot = (verify_screenshot or "").strip() or _extract_png_from_text(evidence)
+        v_url = (verify_url or "").strip()
+
+        # 门禁 1: 必须有真实存在的新实拍截图（>=15KB，且不能拿缺陷原图顶包）
+        if not v_shot:
+            msg = "⛔ 拒绝虚假验收：未提供验收后的新实拍截图（verify_screenshot）。严禁仅凭代码提交/构建/HTTP 200 直接通过，必须真机进入目标页面截图。"
+            bug.setdefault("history", []).append(msg)
+            save_bugs(items)
+            return False, msg
+        v_path = Path(v_shot)
+        if not v_path.is_file() or v_path.stat().st_size < 15360:
+            msg = f"⛔ 拒绝虚假验收：验收截图不存在或文件过小（{v_shot}），疑似空白图或伪造路径。"
+            bug.setdefault("history", []).append(msg)
+            save_bugs(items)
+            return False, msg
+        if orig_shot:
+            try:
+                if v_path.resolve() == Path(orig_shot).resolve():
+                    msg = "⛔ 拒绝虚假验收：验收截图与缺陷原图是同一个文件，严禁拿旧图顶包。"
+                    bug.setdefault("history", []).append(msg)
+                    save_bugs(items)
+                    return False, msg
+            except Exception:
+                pass
+        # 校验新图修改时间不能早于工单创建时间（允许 60s 缓冲）
+        try:
+            c_str = str(bug.get("created_at") or "").strip()
+            if c_str:
+                from datetime import datetime as _dt
+                c_ts = _dt.strptime(c_str, "%Y-%m-%d %H:%M:%S").timestamp()
+                if v_path.stat().st_mtime + 60 < c_ts:
+                    msg = f"⛔ 拒绝虚假验收：验收截图时间早于工单创建时间（{c_str}），严禁拿历史旧图顶包。"
+                    bug.setdefault("history", []).append(msg)
+                    save_bugs(items)
+                    return False, msg
+        except Exception:
+            pass
+
+        # 门禁 2: 禁止停在登录页过审
+        orig_path = urllib.parse.urlparse(orig_url).path.rstrip("/").lower() if orig_url else ""
+        v_path_url = urllib.parse.urlparse(v_url).path.rstrip("/").lower() if v_url else ""
+        if v_url and any(k in v_path_url for k in ("/login", "/signin", "/auth")) and not any(k in orig_path for k in ("/login", "/signin", "/auth")):
+            msg = f"⛔ 拒绝摆烂验收：验收页面仍停留在登录页（{v_url}），未进入目标业务页面（{orig_url}）。"
+            bug.setdefault("history", []).append(msg)
+            save_bugs(items)
+            return False, msg
+
+        # 门禁 3: 若原缺陷在具体业务子路由，禁止只停在根首页 '/' 过审
+        if orig_path and orig_path not in ("", "/", "/home", "/dashboard") and v_url and v_path_url in ("", "/"):
+            msg = f"⛔ 拒绝摆烂验收：验收页面停留在根首页（{v_url}），未进入缺陷复现路由（{orig_path}）。"
+            bug.setdefault("history", []).append(msg)
+            save_bugs(items)
+            return False, msg
+
+        # 门禁 4: 证据描述不得过短
+        if len((evidence or "").strip()) < 10:
+            msg = "⛔ 拒绝虚假验收：evidence 过短，请写清在目标页面的真实操作与视觉/DOM 核验结果。"
+            bug.setdefault("history", []).append(msg)
+            save_bugs(items)
+            return False, msg
+
         bug["status"] = "FIXED"
-        bug.setdefault("history", []).append(f"✅ 第 {bug.get('round', 1)} 轮验收通过：{evidence}")
+        bug["verify_screenshot"] = str(v_path)
+        if v_url:
+            bug["verify_url"] = v_url
+        bug["verified_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        bug.setdefault("history", []).append(f"✅ 第 {bug.get('round', 1)} 轮验收通过（实拍图：{v_path.name}）：{evidence}")
         save_bugs(items)
-        return True, "已标记为已解决"
+        return True, "已通过硬门禁校验并标记为已解决"
     else:
         bug["status"] = "STILL_BROKEN"
         msg = f"❌ 第 {bug.get('round', 1)} 轮验收未通过：{evidence} {remaining_issue}".strip()
@@ -812,7 +896,7 @@ def handle_verify_result(bug_id: str, fixed: bool, evidence: str, remaining_issu
         if int(bug.get("round", 0)) < MAX_FIX_ROUNDS and bug.get("fixer") and bug.get("repo_dir"):
             dispatch_bug_to_fixer(bug_id, bug["fixer"], bug["repo_dir"], extra_feedback=msg, verify_cfg=bug.get("verify_cfg"))
             return True, f"验收未通过，已自动打回给 {bug['fixer']} 重新排队修复（第 {int(bug.get('round',0))+1} 轮）"
-        return True, "验收未通过（已达最大自动重试轮次或未配置修复器）"
+        return True, "已打回为 STILL_BROKEN，工单已重新进入待修复队列（等待 Harness 领单或手动派发）"
 
 
 def start_emergent(
@@ -2164,6 +2248,7 @@ function renderBugs() {
     const actual = escHtml((b.actual || '-').slice(0, 120));
     const status = escHtml(b.status);
     const shotUrl = b.screenshot_url ? escHtml(b.screenshot_url) : '';
+    const vShotUrl = b.verify_screenshot_url ? escHtml(b.verify_screenshot_url) : '';
     const safeTitleJs = String(b.id + ' ' + b.title).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/</g, '&lt;');
     const matchedRun = getRunForBug(b);
     let vidBtn = '';
@@ -2184,7 +2269,8 @@ function renderBugs() {
         <span class="badge ${b.status==='FIXED'?'b-ok':(b.status.startsWith('FIX')||b.status.startsWith('QUEUED')||b.status==='VERIFYING'?'b-info':'b-bug')}">${status}${b.round?(' · R'+b.round):''}</span>
       </div>
       <div class="issue-body">
-        ${shotUrl ? `<img class="issue-thumb" src="${shotUrl}" loading="lazy" onclick="openImgModal('${shotUrl}', '${safeTitleJs}')" title="点击查看大图" />` : ''}
+        ${shotUrl ? `<img class="issue-thumb" src="${shotUrl}" loading="lazy" onclick="openImgModal('${shotUrl}', '${safeTitleJs} · 缺陷原图')" title="缺陷原图（点击放大）" />` : ''}
+        ${vShotUrl ? `<img class="issue-thumb" style="border-color:#22c55e;box-shadow:0 0 0 1px #22c55e;" src="${vShotUrl}" loading="lazy" onclick="openImgModal('${vShotUrl}', '${safeTitleJs} · 验收实拍图')" title="验收后实拍图（点击放大）" />` : ''}
         <div class="issue-detail">
           <div class="kv-line">${actual}</div>
           <div class="meta">
@@ -2961,6 +3047,7 @@ class Handler(BaseHTTPRequestHandler):
             for b in load_all_bugs_merged():
                 item = dict(b)
                 item["screenshot_url"] = _screenshot_to_http_url(b.get("screenshot", ""), host)
+                item["verify_screenshot_url"] = _screenshot_to_http_url(b.get("verify_screenshot", ""), host)
                 enriched.append(item)
             self._json(enriched)
         elif p == "/api/unity/slots":
@@ -3158,8 +3245,15 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/bugs/verify-result"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             bid = (qs.get("id") or [body.get("id", "")])[0]
-            ok, msg = handle_verify_result(bid, bool(body.get("fixed")), body.get("evidence", ""), body.get("remaining_issue", ""))
-            self._json({"ok": ok, "message": msg})
+            ok, msg = handle_verify_result(
+                bid,
+                bool(body.get("fixed")),
+                body.get("evidence", ""),
+                body.get("remaining_issue", ""),
+                verify_screenshot=str(body.get("verify_screenshot") or body.get("screenshot") or ""),
+                verify_url=str(body.get("verify_url") or body.get("url") or ""),
+            )
+            self._json({"ok": ok, "message": msg}, code=200 if ok else 400)
         elif self.path == "/api/stop":
             ok, msg = stop_active_job(body.get("id", ""))
             self._json({"ok": ok, "message": msg})
