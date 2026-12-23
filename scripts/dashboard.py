@@ -2,14 +2,14 @@
 """
 Emergent QA Replay & Trace Web Console (dashboard.py)
 Unified Zero-CLI visual control panel for BOTH Unity Games & Web Apps:
-  - Unity Game Mode: launch any Unity executable via HTTP bridge, record H.264 .mp4 video
+  - Web Browser Mode: Playwright + browser-use / solo recording, F12 console & HTTP error capture, Trace Viewer
     with burned-in Chinese HUD / 4-line red diagnosis cards / 2D mini-radar, run 0-token
     Unity replays, inspect 2D tactical radar trace replay, and close the auto-fix/verify loop.
   - Web Browser Mode: original browser-use 1.0 + emergent_agent + Playwright replay & trace.zip.
   - Shared Closed-Loop Ticket Pool (memory/bugs_store.json): auto-dispatch to DSH/Claude/Codex
     or desktop agent claim (/api/bugs/next), auto-verify on notify-fixed, bounce back up to 3 rounds.
 
-Run: py -3 scripts/dashboard.py --port 39899
+Run: py -3 scripts/dashboard.py --port 39900
 """
 
 import argparse
@@ -31,7 +31,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from unity_sandbox_pool import UnitySandboxPool
+try:
+    from unity_sandbox_pool import UnitySandboxPool
+except ImportError:
+    class UnitySandboxPool:
+        def __init__(self, *a, **kw): pass
+        def status(self): return {"ok": False, "slots": [], "note": "web-only mode"}
+        def list_slots(self): return []
+        def acquire(self, *a, **kw): raise RuntimeError("UnitySandboxPool not available in questpool-web")
+        def release(self, *a, **kw): pass
 
 
 def _load_dotenv():
@@ -57,6 +65,12 @@ BROWSER_USE_PY = SKILL_ROOT / "scripts" / "browser_use_agent.py"
 UNITY_AGENT_PY = SKILL_ROOT / "scripts" / "unity_agent.py"
 UNITY_REPLAY_PY = SKILL_ROOT / "scripts" / "unity_replay.py"
 UNITY_TRACE_HTML = SKILL_ROOT / "scripts" / "unity_trace_viewer.html"
+TERM_SKILL_ROOT = Path(os.environ.get("QUESTPOOL_TERM_DIR", str(SKILL_ROOT / "_disabled_term")))
+TERM_RUNTIME_DIR = TERM_SKILL_ROOT / "runtime"
+TERM_CTL_PY = TERM_SKILL_ROOT / "scripts" / "term_solo_ctl.py"
+TERM_REPLAY_PY = TERM_SKILL_ROOT / "scripts" / "term_replay.py"
+TERM_BUGS_STORE = TERM_RUNTIME_DIR / "bugs_store.json"
+TERM_SESSIONS_JSON = TERM_RUNTIME_DIR / "sessions.json"
 BUGS_STORE = SKILL_ROOT / "memory" / "bugs_store.json"
 BUGS_LOCK = threading.Lock()
 MAX_FIX_ROUNDS = 3
@@ -91,11 +105,29 @@ def list_cases():
             })
         except Exception as e:
             items.append({"file": p.name, "name": p.stem, "target_type": "web", "steps": 0, "error": str(e)})
+    term_cases_dir = TERM_RUNTIME_DIR / "cases"
+    if term_cases_dir.exists():
+        for p in sorted(term_cases_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                cmds = data.get("commands") or data.get("steps") or []
+                items.append({
+                    "file": p.name,
+                    "name": f"终端回放：{data.get('case_name') or data.get('name') or p.stem}",
+                    "target_type": "terminal",
+                    "steps": len(cmds),
+                    "has_teardown": False,
+                    "bugs_count": 0,
+                    "term_case_path": str(p),
+                })
+            except Exception as e:
+                items.append({"file": p.name, "name": p.stem, "target_type": "terminal", "steps": 0, "error": str(e)})
     return items
 
 
 def list_runs():
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    all_bugs = load_bugs()
     items = []
     for d in sorted([x for x in RUNS_DIR.iterdir() if x.is_dir()], key=lambda x: x.stat().st_mtime, reverse=True)[:30]:
         trace = d / "trace.zip"
@@ -124,6 +156,10 @@ def list_runs():
                 pass
         vid_name = f"video/{videos[0].name}" if videos else None
         vid_ext = videos[0].suffix.lstrip(".") if videos else "mp4"
+        run_bugs_cnt = sum(
+            1 for b in all_bugs
+            if b.get("run_id") == d.name or (d.name and d.name in str(b.get("screenshot", "")))
+        )
         items.append({
             "id": d.name,
             "case": report.get("case", d.name) if report else d.name,
@@ -137,8 +173,43 @@ def list_runs():
             "shots": shots,
             "steps_done": steps_done,
             "bugs_hit": bugs_hit,
+            "run_bugs_count": run_bugs_cnt,
             "fails": fails,
         })
+    if TERM_SESSIONS_JSON.exists():
+        try:
+            term_sessions = json.loads(TERM_SESSIONS_JSON.read_text(encoding="utf-8-sig"))
+            for s in term_sessions[:20]:
+                sid = s.get("session_id", "")
+                rec_p = s.get("recording_path", "")
+                log_p = s.get("log_path", "")
+                shots_raw = s.get("screenshots") or []
+                rec_rel = _term_path_to_rel(rec_p)
+                log_rel = _term_path_to_rel(log_p)
+                shots_rel = [_term_path_to_rel(x) for x in shots_raw if _term_path_to_rel(x)]
+                run_bugs_cnt = sum(
+                    1 for b in all_bugs
+                    if sid and (b.get("run_id") == sid or sid in str(b.get("screenshot", "")) or sid in str(b.get("log_path", "")))
+                )
+                items.append({
+                    "id": sid,
+                    "case": f"终端任务：{s.get('case_name', sid)}",
+                    "target_type": "terminal",
+                    "bug_id": "",
+                    "fixed": None,
+                    "has_trace": False,
+                    "has_unity_trace": False,
+                    "video": rec_rel,
+                    "video_ext": Path(rec_p).suffix.lstrip(".") if rec_p else "webp",
+                    "term_log": log_rel,
+                    "shots": shots_rel,
+                    "steps_done": s.get("commands_count", 0),
+                    "bugs_hit": s.get("alerts_count", 0),
+                    "run_bugs_count": run_bugs_cnt,
+                    "fails": 1 if s.get("status") == "FAILED" else 0,
+                })
+        except Exception:
+            pass
     return items
 
 
@@ -343,6 +414,88 @@ def start_replay(case_file: str, slow: int, headless: bool, exe_override: str = 
     return ok, msg
 
 
+def _term_path_to_rel(p_str: str) -> str:
+    if not p_str:
+        return ""
+    try:
+        p = Path(p_str).resolve()
+        root = TERM_RUNTIME_DIR.resolve()
+        if str(p).lower().startswith(str(root).lower()):
+            return p.relative_to(root).as_posix()
+    except Exception:
+        pass
+    return ""
+
+
+def start_term_run(case_name: str, shell: str, cmd_text: str, cwd: str = "", stall_seconds: int = 60):
+    if not TERM_CTL_PY.exists():
+        return False, f"未找到 questpool-term 技能脚本: {TERM_CTL_PY}"
+    case_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", (case_name or "term-job").strip()) or "term-job"
+    shell = (shell or "powershell").strip()
+    cmd_text = (cmd_text or "").strip()
+    if not cmd_text:
+        return False, "请先填写要执行的终端命令"
+    port = 39892
+    runner = (
+        f"import subprocess, sys, time; "
+        f"ctl={str(TERM_CTL_PY)!r}; "
+        f"subprocess.run([sys.executable, ctl, 'start', '--port', '{port}', '--case-name', {case_name!r}, '--stall-seconds', '{int(stall_seconds)}'] + (['--cwd', {cwd!r}] if {bool(cwd.strip())} else []), check=True); "
+        f"time.sleep(1.0); "
+        f"r = subprocess.run([sys.executable, ctl, 'run', '--port', '{port}', '--shell', {shell!r}, '--cmd', {cmd_text!r}]); "
+        f"subprocess.run([sys.executable, ctl, 'close', '--port', '{port}']); "
+        f"sys.exit(r.returncode)"
+    )
+    ok, msg, _ = _spawn_job(f"终端录屏 {case_name}", [sys.executable, "-c", runner], kind="cli")
+    return ok, msg
+
+
+def start_term_replay(case_file: str):
+    if not TERM_REPLAY_PY.exists():
+        return False, f"未找到 term_replay.py: {TERM_REPLAY_PY}"
+    target = (TERM_RUNTIME_DIR / "cases" / Path(case_file).name).resolve()
+    if not target.exists():
+        return False, f"终端用例不存在: {target.name}"
+    ok, msg, _ = _spawn_job(f"终端回放 {target.name}", [sys.executable, str(TERM_REPLAY_PY), str(target)], kind="cli")
+    return ok, msg
+
+
+def load_all_bugs_merged():
+    merged = list(load_bugs())
+    if TERM_BUGS_STORE.exists():
+        try:
+            tbugs = json.loads(TERM_BUGS_STORE.read_text(encoding="utf-8-sig"))
+            for tb in tbugs:
+                item = dict(tb)
+                item.setdefault("target_type", "terminal")
+                if not item.get("url") and item.get("cmd"):
+                    item["url"] = item["cmd"]
+                merged.append(item)
+        except Exception:
+            pass
+    return merged
+
+
+def delete_bug_by_id(bug_id: str) -> tuple[bool, str]:
+    bid = (bug_id or "").strip()
+    if not bid:
+        return False, "缺少工单 ID"
+    items = load_bugs()
+    kept = [b for b in items if b.get("id") != bid]
+    if len(kept) < len(items):
+        save_bugs(kept)
+        return True, f"已删除工单 {bid}"
+    if TERM_BUGS_STORE.exists():
+        try:
+            titems = json.loads(TERM_BUGS_STORE.read_text(encoding="utf-8-sig"))
+            tkept = [b for b in titems if b.get("id") != bid]
+            if len(tkept) < len(titems):
+                TERM_BUGS_STORE.write_text(json.dumps(tkept, ensure_ascii=False, indent=2), encoding="utf-8")
+                return True, f"已删除终端工单 {bid}"
+        except Exception as e:
+            return False, f"删除终端工单失败: {e}"
+    return False, f"未找到工单 {bid}"
+
+
 def load_bugs():
     with BUGS_LOCK:
         if BUGS_STORE.exists():
@@ -427,7 +580,7 @@ def _run_fix_task_now(task: dict):
     save_bugs(items)
 
     callback_cmd = (
-        f"Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:39899/api/bugs/notify-fixed' "
+        f"Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:39900/api/bugs/notify-fixed' "
         f"-ContentType 'application/json; charset=utf-8' "
         f"-Body (@{{id='{bug_id}'; summary='已完成修复并部署'}} | ConvertTo-Json)"
     )
@@ -579,7 +732,7 @@ def trigger_bug_verify(bug_id: str, fix_summary: str = "", model: str = "", user
         return True, f"{bug_id} 正在验收中，跳过重复触发"
     vcfg = bug.get("verify_cfg") or {}
     use_model = model or vcfg.get("model") or os.environ.get("QA_MODEL", "gpt-4o-mini")
-    cb_url = f"http://127.0.0.1:39899/api/bugs/verify-result?id={urllib.parse.quote(bug_id)}"
+    cb_url = f"http://127.0.0.1:39900/api/bugs/verify-result?id={urllib.parse.quote(bug_id)}"
 
     if bug.get("target_type") == "unity":
         use_exe = exe or vcfg.get("exe") or bug.get("exe_path") or os.environ.get("QUESTPOOL_UNITY_EXE", "")
@@ -680,7 +833,7 @@ def start_emergent(
     mode_txt = f"限时 {duration_minutes:g} 分钟(无限步)" if duration_minutes > 0 else f"{max_steps} 步"
     loop_tag = f"·全自动→{fixer}" if auto_fix else ""
     auto_args = [
-        "--auto-dispatch-url", "http://127.0.0.1:39899/api/bugs/auto-dispatch",
+        "--auto-dispatch-url", "http://127.0.0.1:39900/api/bugs/auto-dispatch",
         "--fixer", fixer,
         "--repo-dir", repo_dir,
     ] if auto_fix else []
@@ -722,13 +875,13 @@ def start_emergent(
 
 def start_unity_emergent(body: dict):
     exe = str(body.get("exe") or "").strip()
-    scene = str(body.get("scene") or "").strip()
+    scene = str(body.get("scene") or "park").strip()
     model = str(body.get("model") or os.environ.get("QA_MODEL", "gpt-4o-mini")).strip()
     goal = str(body.get("goal") or "按真实玩法规则自主探索，排查 3D 卡模、镜头遮挡、战斗判定与 C# 异常").strip()
     max_steps = int(body.get("max_steps", 15))
     duration_minutes = float(body.get("duration_minutes", 0.0))
-    width = int(body.get("width", 1920))
-    height = int(body.get("height", 1080))
+    width = int(body.get("width", 960))
+    height = int(body.get("height", 540))
     timescale = float(body.get("timescale", 1.5))
     emg_port = int(body.get("emergent_port", 18899))
     dev_port = int(body.get("dev_port", 18420))
@@ -777,7 +930,7 @@ def start_unity_emergent(body: dict):
             cmd.append("--headless")
         if auto_fix:
             cmd.extend([
-                "--auto-dispatch-url", "http://127.0.0.1:39899/api/bugs/auto-dispatch",
+                "--auto-dispatch-url", "http://127.0.0.1:39900/api/bugs/auto-dispatch",
                 "--fixer", fixer,
                 "--repo-dir", repo_dir,
             ])
@@ -826,300 +979,853 @@ def open_trace_viewer(run_id: str):
     return True, "已拉起 Playwright 可视化时间轴窗口"
 
 
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#4338ca"/>'
+    '</linearGradient></defs>'
+    '<rect width="64" height="64" rx="15" fill="url(#g)"/>'
+    '<path d="M46 32a14 14 0 1 1-4.1-9.9" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round"/>'
+    '<polygon points="43,14 48,24 37,24" fill="#ffffff"/>'
+    '<polygon points="27,25 40,32 27,39" fill="#ffffff"/>'
+    '<circle cx="49" cy="49" r="7" fill="#22c55e" stroke="#4338ca" stroke-width="2.5"/>'
+    '</svg>'
+)
+
+
 HTML_PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Emergent QA 统一闭环控制台（Unity 游戏 / Web 浏览器）</title>
+<title>RPT Unity · 视觉实证 QA 控制台</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="shortcut icon" href="/favicon.svg" />
 <style>
-  :root { --bg:#f5f7fb; --card:#fff; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --primary:#2563eb; --danger:#dc2626; --ok:#16a34a; --unity:#7c3aed; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:"Microsoft YaHei","Segoe UI",sans-serif; background:var(--bg); color:var(--text); }
-  header { background:#0f172a; color:#fff; padding:14px 28px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
-  header h1 { margin:0; font-size:18px; font-weight:700; }
-  header span.sub { font-size:12.5px; color:#94a3b8; display:block; margin-top:2px; }
-  .mode-tabs { display:flex; gap:8px; background:#1e293b; padding:4px; border-radius:10px; }
-  .mode-tabs button { background:transparent; color:#cbd5e1; border:none; padding:7px 14px; border-radius:7px; font-weight:600; font-size:13px; cursor:pointer; }
-  .mode-tabs button.active { background:#7c3aed; color:#fff; }
-  .mode-tabs button.active.web-active { background:#2563eb; }
-  main { max-width:1320px; margin:20px auto; padding:0 20px 40px; display:grid; grid-template-columns:1fr 1.15fr; gap:20px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; box-shadow:0 2px 8px rgba(15,23,42,.04); }
-  .card h2 { margin:0 0 12px; font-size:15.5px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
-  .row { border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:10px; display:flex; flex-direction:column; gap:8px; }
-  .row-top { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; }
-  .title { font-weight:700; font-size:14px; }
-  .meta { font-size:12px; color:var(--muted); display:flex; flex-wrap:wrap; gap:10px; }
-  .btns { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-  button, select, input.inp { font-family:inherit; font-size:12.5px; border-radius:7px; padding:6px 11px; border:1px solid var(--border); background:#fff; }
-  button { cursor:pointer; }
-  button.primary { background:var(--primary); color:#fff; border-color:var(--primary); font-weight:600; }
-  button.primary:hover { background:#1d4ed8; }
-  button.trace { background:var(--unity); color:#fff; border-color:var(--unity); font-weight:600; }
-  button.trace:hover { background:#6d28d9; }
-  button:disabled { opacity:.5; cursor:not-allowed; }
-  .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:700; }
-  .b-bug { background:#fee2e2; color:#b91c1c; }
-  .b-ok { background:#dcfce7; color:#15803d; }
-  .b-info { background:#dbeafe; color:#1d4ed8; }
-  .b-unity { background:#ede9fe; color:#6d28d9; }
-  pre.log { background:#0b1220; color:#e2e8f0; padding:12px; border-radius:8px; font-size:12px; height:240px; overflow:auto; margin:8px 0 0; white-space:pre-wrap; }
-  .gallery { display:grid; grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:10px; margin-top:10px; }
-  .gallery a { display:block; border:1px solid var(--border); border-radius:8px; overflow:hidden; text-decoration:none; color:var(--text); background:#f8fafc; }
-  .gallery img { width:100%; height:105px; object-fit:cover; display:block; }
-  .gallery span { display:block; padding:4px 6px; font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  video { width:100%; border-radius:8px; margin-top:10px; background:#000; }
-  .toolbar { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
-  .video-modal { position:fixed; inset:0; background:rgba(2,6,23,.92); z-index:9999; display:none; flex-direction:column; align-items:center; justify-content:center; padding:18px; }
-  .video-modal.open { display:flex; }
-  .video-modal-bar { width:min(96vw,1500px); display:flex; justify-content:space-between; align-items:center; color:#f8fafc; margin-bottom:10px; font-size:14px; font-weight:600; }
-  .video-modal video { width:min(96vw,1500px); height:84vh; max-height:84vh; margin:0; border-radius:10px; background:#000; object-fit:contain; }
-  .video-modal button { background:#1e293b; color:#fff; border-color:#475569; }
-  details.log-fold { margin-top:14px; }
-  details.log-fold summary { cursor:pointer; font-size:12.5px; color:var(--muted); user-select:none; }
-  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-  @media (max-width:960px) { main { grid-template-columns:1fr; } }
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --sidebar: #0f172a;
+    --sidebar-hover: #1e293b;
+    --sidebar-active: rgba(37, 99, 235, 0.22);
+    --text: #0f172a;
+    --text-sec: #475569;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --danger: #dc2626;
+    --ok: #15803d;
+    --warn: #b45309;
+    --radius: 8px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app-shell { display: flex; min-height: 100vh; }
+
+  /* Left Enterprise Sidebar */
+  aside.sidebar {
+    width: 228px;
+    flex-shrink: 0;
+    background: var(--sidebar);
+    color: #e2e8f0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid #1e293b;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+  }
+  .brand {
+    height: 56px;
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  .brand-mark {
+    width: 30px;
+    height: 26px;
+    border-radius: 6px;
+    background: #2563eb;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 11px;
+    letter-spacing: 0.2px;
+  }
+  .brand-name { font-weight: 700; font-size: 14px; color: #f8fafc; letter-spacing: 0.2px; }
+  .brand-tag { font-size: 10.5px; color: #94a3b8; display: block; margin-top: -2px; }
+  .nav-group { padding: 14px 10px 4px; }
+  .nav-label { font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: 0.6px; padding: 0 10px 6px; }
+  .nav-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 9px;
+    padding: 8px 10px;
+    margin-bottom: 2px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #cbd5e1;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: background .12s, color .12s;
+  }
+  .nav-item:hover { background: var(--sidebar-hover); color: #fff; }
+  .nav-item.active { background: var(--sidebar-active); color: #fff; font-weight: 600; box-shadow: inset 2px 0 0 #3b82f6; }
+  .nav-item .nav-left { display: flex; align-items: center; gap: 9px; }
+  .nav-item .nav-cnt { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(148,163,184,.18); color: #cbd5e1; font-weight: 600; }
+  .nav-item.active .nav-cnt { background: rgba(59,130,246,.35); color: #dbeafe; }
+  .sidebar-footer {
+    margin-top: auto;
+    padding: 12px 16px;
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+    font-size: 11.5px;
+    color: #64748b;
+  }
+
+  /* Main Area */
+  .main-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  header.topbar {
+    height: 56px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .topbar-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--text); }
+  .topbar-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar-right { display: flex; align-items: center; gap: 10px; }
+  .mode-tabs { display: inline-flex; background: #f1f5f9; padding: 3px; border-radius: 7px; border: 1px solid var(--border); }
+  .mode-tabs button {
+    background: transparent;
+    color: var(--text-sec);
+    border: none;
+    padding: 4px 11px;
+    border-radius: 5px;
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .mode-tabs button.active, .mode-tabs button.active.web-active {
+    background: #fff;
+    color: var(--primary);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+
+  .content { padding: 20px 24px 40px; max-width: 1440px; width: 100%; }
+
+  /* KPI Metric Strip */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .kpi-val { font-size: 24px; font-weight: 700; color: var(--text); margin-top: 4px; letter-spacing: -0.5px; }
+  .kpi-val.danger { color: var(--danger); }
+  .kpi-val.ok { color: var(--ok); }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  /* Workspace Grid & Cards */
+  .workspace-grid { display: grid; grid-template-columns: 1fr 1.2fr; gap: 18px; align-items: stretch; }
+  .workspace-grid.single-col { grid-template-columns: 1fr; }
+  #colLeft, #colRight { display: flex; flex-direction: column; min-width: 0; }
+  #cardJobs { flex: 1; display: flex; flex-direction: column; margin-bottom: 0; }
+  #cardJobs details.log-fold { flex: 1; display: flex; flex-direction: column; }
+  #cardJobs pre.log { flex: 1; min-height: 220px; height: auto; }
+  #cardBugs { flex: 1; display: flex; flex-direction: column; margin-bottom: 0; }
+  #bugsList { flex: 1; display: flex; flex-direction: column; }
+  #bugsList .pager { margin-top: auto; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    margin-bottom: 16px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-bottom: 12px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid #f1f5f9;
+  }
+  .card-title { margin: 0; font-size: 14px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 8px; }
+  .card-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  /* Rows & Tables */
+  .row {
+    width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: #fff;
+    transition: border-color .12s, box-shadow .12s;
+  }
+  .row:hover { border-color: var(--border-strong); box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04); }
+  .row-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .title { font-weight: 600; font-size: 13.5px; color: var(--text); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--muted); }
+  .meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
+  .btns { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+
+  /* Form Controls & Buttons */
+  button, select, input.inp {
+    font-family: inherit;
+    font-size: 12.5px;
+    border-radius: 6px;
+    padding: 6px 11px;
+    border: 1px solid var(--border-strong);
+    background: #fff;
+    color: var(--text);
+    transition: background .12s, border-color .12s;
+  }
+  input.inp:focus, select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12); }
+  button { cursor: pointer; font-weight: 500; display: inline-flex; align-items: center; gap: 5px; }
+  button:hover { background: #f8fafc; border-color: #94a3b8; }
+  button.primary { background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 600; }
+  button.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+  button.trace { background: #f8fafc; color: var(--text); border-color: var(--border-strong); font-weight: 600; }
+  button.trace:hover { background: #f1f5f9; border-color: #94a3b8; }
+  button.danger { background: #fff; color: var(--danger); border-color: #fecaca; }
+  button.danger:hover { background: #fef2f2; border-color: #f87171; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  a { text-decoration: none; }
+
+  /* Status Pills */
+  .badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid transparent; }
+  .b-bug { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+  .b-ok { background: #f0fdf4; color: #15803d; border-color: #bbf7d0; }
+  .b-info { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+  .b-unity { background: #f5f3ff; color: #6d28d9; border-color: #ddd6fe; }
+  .b-warn { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+
+  /* Filter Pills */
+  .filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  .pill-group { display: inline-flex; gap: 4px; background: #f1f5f9; padding: 3px; border-radius: 6px; }
+  .pill-btn { border: none; background: transparent; padding: 4px 10px; border-radius: 4px; font-size: 12px; color: var(--text-sec); cursor: pointer; font-weight: 500; }
+  .pill-btn.active { background: #fff; color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(15,23,42,.08); }
+
+  /* Issue Card Layout */
+  .issue-body { display: flex; gap: 14px; align-items: flex-start; }
+  .issue-thumb {
+    width: 176px;
+    height: 106px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+    cursor: zoom-in;
+    background: #f1f5f9;
+  }
+  .issue-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .kv-line { font-size: 12px; color: var(--text-sec); word-break: break-all; }
+  .kv-line b { color: var(--text); font-weight: 600; }
+
+  /* Auto-loop Banner */
+  .loop-box {
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    padding: 8px 11px;
+    border-radius: 6px;
+    color: var(--text-sec);
+    font-weight: 500;
+  }
+
+  pre.log { background: #0f172a; color: #cbd5e1; padding: 12px 14px; border-radius: 6px; font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; height: 220px; overflow: auto; margin: 8px 0 0; white-space: pre-wrap; border: 1px solid #1e293b; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 10px; margin-top: 10px; }
+  .gallery a { display: block; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; color: var(--text); background: #f8fafc; }
+  .gallery img { width: 100%; height: 102px; object-fit: cover; display: block; }
+  .gallery span { display: block; padding: 4px 7px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+  details.log-fold { margin-top: 10px; }
+  details.log-fold summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
+
+  /* Modals (Video & Image Lightbox) */
+  .video-modal { position: fixed; inset: 0; background: rgba(2, 6, 23, .88); backdrop-filter: blur(4px); z-index: 9999; display: none; flex-direction: column; align-items: center; justify-content: center; padding: 20px; }
+  .video-modal.open { display: flex; }
+  .video-modal-bar { width: min(94vw, 1440px); display: flex; justify-content: space-between; align-items: center; color: #f8fafc; margin-bottom: 12px; font-size: 14px; font-weight: 600; }
+  .video-modal video, .video-modal img.lightbox-img { width: min(94vw, 1440px); max-height: 84vh; border-radius: 8px; background: #000; object-fit: contain; box-shadow: 0 20px 50px rgba(0,0,0,.5); }
+  .video-modal button { background: #1e293b; color: #f8fafc; border-color: #334155; }
+  .video-modal button:hover { background: #334155; }
+  .adv-fold { border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; background: #f8fafc; }
+  .adv-fold summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-sec); user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between; }
+  .adv-fold summary::after { content: "展开"; font-size: 11px; color: var(--muted); font-weight: 500; }
+  .adv-fold[open] summary::after { content: "收起"; }
+  .adv-fold-body { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .case-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; background: #fff; }
+  .case-row:hover { border-color: var(--border-strong); }
+  .export-menu { position: relative; display: inline-block; }
+  .export-pop { display: none; position: absolute; right: 0; top: 34px; background: #fff; border: 1px solid var(--border-strong); border-radius: 7px; box-shadow: 0 10px 24px rgba(15,23,42,.12); min-width: 152px; z-index: 50; padding: 4px; }
+  .export-pop.open { display: flex; flex-direction: column; gap: 2px; }
+  .export-pop a, .export-pop button { width: 100%; text-align: left; border: none; background: transparent; padding: 6px 10px; border-radius: 5px; font-size: 12px; color: var(--text); display: block; cursor: pointer; }
+  .export-pop a:hover, .export-pop button:hover { background: #f1f5f9; }
+  .issue-thumb { width: 132px; height: 82px; object-fit: cover; border-radius: 5px; border: 1px solid var(--border); flex-shrink: 0; cursor: zoom-in; background: #f1f5f9; }
+  .kpi-bar { height: 6px; border-radius: 999px; background: #e2e8f0; overflow: hidden; margin-top: 8px; }
+  .kpi-bar > i { display: block; height: 100%; background: var(--primary); border-radius: 999px; }
+  .kpi-bar.ok > i { background: var(--ok); }
+  .kpi-bar.warn > i { background: #d97706; }
+  .kpi-bar.danger > i { background: var(--danger); }
+  .ana-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .bar-row { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; font-size: 12.5px; }
+  .bar-label { width: 128px; color: var(--text-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }
+  .bar-track { flex: 1; height: 10px; background: #f1f5f9; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; background: var(--primary); }
+  .bar-num { width: 54px; text-align: right; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .donut-wrap { display: flex; align-items: center; gap: 22px; padding: 6px 0; }
+  .legend-list { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+  .legend-item { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; }
+  .legend-left { display: flex; align-items: center; gap: 8px; color: var(--text-sec); }
+  .dot { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+  table.ent-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.ent-table th { text-align: left; font-weight: 600; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--border); background: #f8fafc; font-size: 12px; }
+  table.ent-table td { padding: 9px 10px; border-bottom: 1px solid #f1f5f9; color: var(--text); }
+  table.ent-table tr:hover td { background: #f8fafc; }
+  .flow-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; padding: 12px 14px; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; }
+  .flow-node { background: #fff; border: 1px solid var(--border-strong); border-radius: 6px; padding: 7px 11px; font-size: 12px; line-height: 1.4; min-width: 124px; }
+  .flow-node strong { display: block; color: var(--text); font-size: 12.5px; }
+  .flow-node span { color: var(--muted); font-size: 11px; }
+  .flow-node.hi { border-color: #93c5fd; background: #eff6ff; }
+  .flow-node.ok { border-color: #86efac; background: #f0fdf4; }
+  .flow-node.warn { border-color: #fcd34d; background: #fffbeb; }
+  .flow-arrow { color: #94a3b8; font-weight: 700; font-size: 14px; user-select: none; }
+  .prompt-box { background: #0f172a; color: #e2e8f0; border-radius: 6px; padding: 10px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
+  .prompt-box button { background: #1e293b; color: #f8fafc; border-color: #334155; flex-shrink: 0; }
+  .prompt-box button:hover { background: #334155; }
+  .run-bugs-box { margin-top: 10px; padding-top: 10px; border-top: 1px solid #f1f5f9; display: flex; flex-direction: column; gap: 8px; }
+  .run-bug-item { display: flex; gap: 12px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: #f8fafc; }
+  .run-bug-item img { width: 120px; height: 74px; object-fit: cover; border-radius: 4px; border: 1px solid var(--border); flex-shrink: 0; cursor: zoom-in; background: #fff; }
+  .pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #f1f5f9; font-size: 12px; color: var(--muted); }
+  .pager .btns { gap: 6px; }
+  .pager button { padding: 4px 10px; font-size: 12px; }
+  .hidden-section { display: none !important; }
+
+  @media (max-width: 1100px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .workspace-grid { grid-template-columns: 1fr; }
+    aside.sidebar { width: 196px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div>
-    <h1>QuestPool (Unity) — Vision-Verified QA Bounty Pool</h1>
-    <span class="sub">全程录屏留证 · 原生视觉审图 · 独立盲测验货 · 假修一键驳回重做（多槽位 Unity 沙盒任务池）</span>
-  </div>
-  <div class="mode-tabs">
-    <button id="tabUnity" class="active" onclick="switchMode('unity')">🎮 Unity 游戏模式</button>
-    <button id="tabWeb" onclick="switchMode('web')">🌐 Web 浏览器模式</button>
-  </div>
-</header>
-<main>
-  <section>
-    <!-- UNITY EXPLORATION PANEL -->
-    <div id="panelUnity" class="card" style="margin-bottom:18px;border-color:#c4b5fd;">
-      <h2>
-        <span>🎮 Unity 自主涌现探索（实机游戏录屏 + 2D 雷达 + C# 监控）</span>
-        <span class="badge b-unity">EmergentTestBridge</span>
-      </h2>
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        <div class="btns">
-          <select id="uPreset" onchange="applyUnityPreset()" style="flex:1;"></select>
-          <button onclick="saveUnityPreset()">💾 记住当前游戏</button>
+<div class="app-shell">
+  <!-- Left Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" style="background:#4f46e5;">U3D</div>
+      <div>
+        <div class="brand-name">RPT</div>
+        <span class="brand-tag">Unity 3D TestOps</span>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-label">工作台</div>
+      <button class="nav-item active" id="navAnalytics" onclick="switchView('analytics')">
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          效能总览 (KPI)
+        </span>
+      </button>
+      <button class="nav-item" id="navIssues" onclick="switchView('issues')">
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          缺陷工单池
+        </span>
+        <span class="nav-cnt" id="navCntBugs">0</span>
+      </button>
+      <button class="nav-item" id="navRuns" onclick="switchView('runs')">
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+          录屏与批次
+        </span>
+        <span class="nav-cnt" id="navCntRuns">0</span>
+      </button>
+      <button class="nav-item" id="navCases" onclick="switchView('cases')">
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          0-Token 用例库
+        </span>
+        <span class="nav-cnt" id="navCntCases">0</span>
+      </button>
+      <button class="nav-item" id="navGuide" onclick="switchView('guide')">
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+          快速开始
+        </span>
+      </button>
+    </div>
+
+    <div class="sidebar-footer">
+      <div>Playwright · Trace · F12</div>
+      <div style="margin-top:2px;color:#475569;">Vision-Verified Closed Loop</div>
+    </div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <div class="main-wrap">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 class="topbar-title" id="viewTitle">工作台总览</h1>
+        <span class="topbar-sub">实机录屏取证 · 缺陷工单闭环 · 0-Token 确定性回归</span>
+      </div>
+      <div class="topbar-right">
+        <button class="primary" onclick="copyDshDesktopPrompt()">复制 Harness 领单指令</button>
+        <button id="storageBtn" onclick="runStorageCleanup()" title="保留所有工单截图与 MP4，自动清理超大 trace.zip、重复 WebM 和冗余过程截图">存储瘦身</button>
+        <a href="/api/bugs/export?fmt=xlsx" download="bugs_report.xlsx"><button>导出 Excel (含图)</button></a>
+        <button onclick="refreshAll()">刷新数据</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- KPI Summary Strip -->
+      <div class="kpi-grid" id="kpiStrip">
+        <div class="kpi-card">
+          <div class="kpi-label">待处理缺陷 (OPEN)</div>
+          <div class="kpi-val danger" id="kpiOpen">0</div>
+          <div class="kpi-sub">待修复或复测打回工单</div>
         </div>
-        <input id="uExe" class="inp" value="" placeholder="Unity 游戏可执行文件路径 (例如 D:\MyUnityGame\Game.exe)" />
-        <div class="btns">
-          <input id="uModel" class="inp" list="modelChoices" value="gemini-3-flash-preview" style="flex:1;" placeholder="模型名称 (如 gemini-3-flash-preview / gpt-4o-mini)" />
-          <datalist id="modelChoices">
-            <option value="gemini-3-flash-preview"></option>
-            <option value="deepseek-v4.1-flash"></option>
-            <option value="gpt-4o-mini"></option>
-            <option value="deepseek-chat"></option>
-            <option value="claude-3-7-sonnet-latest"></option>
-          </datalist>
-          <select id="uBudget">
-            <option value="steps:50" selected>🔢 深度扫图 50 步（Deep Raid 默认）</option>
-            <option value="steps:25">🔢 中度探索 25 步</option>
-            <option value="steps:12">🔢 快速冒烟 12 步</option>
-            <option value="time:5">⏱ 限时 5 分钟</option>
-            <option value="time:10">⏱ 限时 10 分钟</option>
-            <option value="time:30">⏱ 限时 30 分钟</option>
-          </select>
-          <input id="uScene" class="inp" value="" style="width:160px;" placeholder="起始场景名 (留空不跳转)" />
+        <div class="kpi-card">
+          <div class="kpi-label">已核销闭环 (FIXED)</div>
+          <div class="kpi-val ok" id="kpiFixed">0</div>
+          <div class="kpi-sub">独立盲测 + F12 零报错通过</div>
         </div>
-        <div class="btns">
-          <select id="uRes">
-            <option value="1920x1080" selected>录屏 1920x1080 (1080P 大屏原画 · 默认)</option>
-            <option value="1280x720">录屏 1280x720 (720P 高清)</option>
-            <option value="960x540">录屏 960x540 (轻量快速)</option>
-          </select>
-          <select id="uScale">
-            <option value="1.0">倍速 1.0x</option>
-            <option value="1.5" selected>倍速 1.5x</option>
-            <option value="2.0">倍速 2.0x</option>
-          </select>
-          <input id="uPorts" class="inp" value="18899,18420,18998" style="width:170px;" title="EmergentPort, DevPort, CliPort" placeholder="端口: 18899,18420,18998" />
+        <div class="kpi-card">
+          <div class="kpi-label">录屏测试批次</div>
+          <div class="kpi-val" id="kpiRuns">0</div>
+          <div class="kpi-sub">支持 MP4 / MOV / Trace 溯源</div>
         </div>
-        <div class="btns">
-          <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" id="uVision" checked /> 👁 视觉截屏看图</label>
-          <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" id="uDuty" /> 🎯 自动启用测试模式参数</label>
-          <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" id="uAttach" /> 🔗 附着已运行游戏</label>
+        <div class="kpi-card">
+          <div class="kpi-label">0-Token 回放用例</div>
+          <div class="kpi-val" id="kpiCases">0</div>
+          <div class="kpi-sub">确定性回归脚本，零模型消耗</div>
         </div>
-        <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;background:#f5f3ff;border:1px solid #ddd6fe;padding:7px 10px;border-radius:8px;color:#4c1d95;font-weight:600;">
-          <input type="checkbox" id="uAutoFix" />
-          🔄 开启全自动大循环（发现游戏 Bug 立即派给右侧 DSH/Claude/Codex 改 C# 编译部署 → 自动开游戏录屏复测 → 没过打回重试，最多 3 轮）
-        </label>
-        <input id="uGoal" class="inp" value="按游戏真实玩法规则深度探索 50 步，排查 3D 卡模、镜头遮挡、UI 重叠截断、状态机异常、重复进图残留与 C# 运行报错" placeholder="探索目标" />
-        <div style="background:#f8fafc;border:1px solid var(--border);border-radius:9px;padding:9px 11px;display:flex;flex-direction:column;gap:6px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-            <span style="font-size:12.5px;font-weight:700;color:#4c1d95;">🪟 多窗口沙盒槽位池（NTFS 联接 0 冗余 · 自动分配独立端口与最新 DLL）</span>
-            <div class="btns">
-              <select id="uMaxSlots" onchange="updateSlotCount()" style="padding:3px 8px;font-size:12px;">
-                <option value="2">2 窗口并发</option>
-                <option value="3" selected>3 窗口并发</option>
-                <option value="4">4 窗口并发</option>
-                <option value="6">6 窗口并发</option>
-              </select>
-              <button style="padding:3px 9px;font-size:12px;" onclick="syncUnitySlots()">🔄 预建并同步最新 DLL</button>
+      </div>
+
+      <!-- QUICK START GUIDE VIEW -->
+      <div id="viewGuide" class="hidden-section">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">方式一：单兵全自动闭环（让 Harness 直接调 rpt-unity 技能跑完整个循环）</h2>
+              <div class="card-desc">适合单项目自测自修：给 Harness 发一句话，自动完成探索录屏、建单、修码、独立盲测验货，直到全部通过</div>
             </div>
+            <span class="badge b-info">推荐 · 全自动</span>
           </div>
-          <div id="slotsBar" class="btns" style="font-size:12px;color:var(--muted);">加载槽位状态...</div>
+          <div class="flow-strip">
+            <div class="flow-node hi"><strong>1. 发一句话</strong><span>调用 rpt 技能</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node"><strong>2. Scout 斥候</strong><span>MP4 录屏 + F12 建单</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node"><strong>3. Hunter 猎人</strong><span>看实拍图修码构建</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node warn"><strong>4. Inquisitor 裁判官</strong><span>独立盲测 · 假修打回</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node ok"><strong>5. FIXED 核销</strong><span>最多 3 轮防震荡</span></div>
+          </div>
+          <div class="prompt-box">
+            <span id="promptMode1">用 rpt-unity 对当前 Unity 游戏构建包跑一轮实机探索与 2D 雷达录屏，发现卡模/穿墙/战斗判定/C# 报错直接建单、在当前仓库修复并独立盲测验收。</span>
+            <button onclick="copyTextById('promptMode1')">复制指令</button>
+          </div>
         </div>
-        <div class="btns">
-          <button class="trace" onclick="runUnityEmergent(false)">🎮 启动可见游戏自主探索（录视频）</button>
-          <button onclick="runUnityEmergent(true)">⚡ 后台不抢焦点探索（可连续点开多窗口）</button>
-          <button style="color:#dc2626;border-color:#fca5a5;" onclick="stopJob()">⏹ 紧急停止</button>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">方式二：分工流水线（测试入池，另一批 Harness 上看板领单修复）</h2>
+              <div class="card-desc">适合测试与研发分离、或多编码 Agent 并发修 Bug：测试先扫完入池，研发 Agent 循环抢单并触发自动复测</div>
+            </div>
+            <span class="badge b-ok">并发领单</span>
+          </div>
+          <div class="flow-strip">
+            <div class="flow-node hi"><strong>1. 测试侧跑 rpt</strong><span>录屏取证并写入工单池</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node"><strong>2. 原子领单</strong><span>GET /api/bugs/next</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node"><strong>3. 改码部署</strong><span>DSH / Claude / Codex</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node warn"><strong>4. 回调复测</strong><span>POST /notify-fixed</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node ok"><strong>5. 核销 / 打回</strong><span>未过自动退回队列</span></div>
+          </div>
+          <div class="btns" style="margin-top:10px;">
+            <button class="primary" onclick="copyDshDesktopPrompt()">一键复制 Harness 领单指令</button>
+            <button onclick="switchView('issues')">前往缺陷工单池</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">方式三：只测不改 · 一键交付验收包（Stage / 客户环境验收）</h2>
+              <div class="card-desc">不能改被测平台代码时，跑完验收文档直接导出带真实截图的 Excel、MP4 录屏和 0-Token 回归脚本交差</div>
+            </div>
+            <span class="badge b-warn">只测不改</span>
+          </div>
+          <div class="flow-strip">
+            <div class="flow-node hi"><strong>1. 丢给 Harness 文档</strong><span>按 PDF/用例用 rpt 实测</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node"><strong>2. 自动留证</strong><span>冰蓝 HUD + 红框截图 + MP4</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node ok"><strong>3. 一键导出交差</strong><span>Excel(嵌图) + MP4 + 0-Token</span></div>
+          </div>
+          <div class="btns" style="margin-top:10px;">
+            <button class="primary" onclick="switchView('runs')">前往录屏与批次导出</button>
+            <a href="/api/bugs/export?fmt=xlsx" download="bugs_report.xlsx"><button>直接下载全部工单 Excel(含图)</button></a>
+          </div>
+        </div>
+
+        <div class="ana-grid">
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-head"><h2 class="card-title">多槽位沙箱池与 2D 战术雷达</h2></div>
+            <div class="kv-line">内置 <b>NTFS 零拷贝并发沙箱池</b>（<code>/api/unity/slots</code>），多槽位独立运行客户端，避免单实例文件锁冲突；每次探索同步产出 1920×1080 MP4 与 2D 战术雷达回放。</div>
+          </div>
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-head"><h2 class="card-title">防爆盘与人工兜底机制</h2></div>
+            <div class="kv-line">默认关闭超大 <code>trace.zip</code>、结束自动转 H.264 MP4 并删原始 WebM；顶部 <b>「存储瘦身」</b> 可随时一键清理冗余文件（自动保护所有工单截图与 MP4）。若发现 AI 假修，工单卡片支持一键 <b>「打回」</b>。</div>
+          </div>
         </div>
       </div>
-    </div>
 
-    <!-- WEB EXPLORATION PANEL -->
-    <div id="panelWeb" class="card" style="margin-bottom:18px;border-color:#93c5fd;display:none;">
-      <h2>
-        <span>🧠 Web AI 自主涌现探索（无剧本 Guitar Solo）</span>
-        <span class="badge b-info">OpenAI-Compatible API</span>
-      </h2>
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        <div class="btns">
-          <select id="emEngine">
-            <option value="browser-use" selected>🔥 browser-use 1.0（成熟开源内核）</option>
-            <option value="custom">🎥 自研引擎（红框四行批注 + 视频）</option>
-          </select>
-          <select id="emModel">
-            <option value="gpt-4o-mini" selected>gpt-4o-mini</option>
-            <option value="deepseek-chat">deepseek-chat</option>
-            <option value="claude-3-7-sonnet-latest">claude-3-7-sonnet-latest</option>
-          </select>
-          <select id="emBudget">
-            <option value="time:3">⏱ 限时 3 分钟（无限步）</option>
-            <option value="time:5" selected>⏱ 限时 5 分钟（无限步）</option>
-            <option value="time:10">⏱ 限时 10 分钟（无限步）</option>
-            <option value="time:30">⏱ 限时 30 分钟（无限步）</option>
-            <option value="steps:12">🔢 固定 12 步</option>
-          </select>
-          <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" id="emVision" checked /> 👁 视觉看图 + 自动排版扫描</label>
+      <!-- ANALYTICS / KPI VIEW -->
+      <div id="viewAnalytics" class="hidden-section">
+        <div class="kpi-grid" id="anaKpiStrip"></div>
+        <div class="ana-grid">
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-head">
+              <h2 class="card-title">缺陷严重级别分布</h2>
+              <span class="mono" id="anaLevelTotal">0 条</span>
+            </div>
+            <div id="anaLevelBars"></div>
+          </div>
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-head">
+              <h2 class="card-title">端侧覆盖分布（Unity 3D / 其他）</h2>
+              <span class="mono" id="anaPlatTotal">0 批次</span>
+            </div>
+            <div id="anaPlatDonut"></div>
+          </div>
         </div>
-        <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;background:#f5f3ff;border:1px solid #ddd6fe;padding:7px 10px;border-radius:8px;color:#4c1d95;font-weight:600;">
-          <input type="checkbox" id="emAutoFix" />
-          🔄 开启全自动大循环（发现 Bug 立即排队发给右侧 DSH/Claude/Codex 修复 → 修完自动开浏览器验收 → 不通过再打回重试，最多 3 轮）
-        </label>
-        <div class="btns">
-          <select id="emPreset" onchange="applyPreset()" style="flex:1;">
-            <option value="">📂 选择已保存的网站账号...</option>
-          </select>
-          <button onclick="savePreset()">💾 记住当前站点</button>
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">近 7 天缺陷发现与闭环趋势</h2>
+            <span class="meta"><span>蓝柱：新发现</span><span>绿柱：已核销</span></span>
+          </div>
+          <div id="anaTrendChart"></div>
         </div>
-        <input id="emUrl" class="inp" value="http://localhost:3000" placeholder="起点网址（支持任意平台）" />
-        <div class="btns">
-          <input id="emUser" class="inp" value="" style="flex:1;" placeholder="登录账号（留空则手动登录）" />
-          <input id="emPass" class="inp" type="password" value="" style="flex:1;" placeholder="登录密码（留空则手动登录）" />
-        </div>
-        <input id="emGoal" class="inp" value="自由探索平台找边界校验、弹窗空白、风格不一致、F12接口报错，不留脏数据" placeholder="探索目标" />
-        <div class="btns">
-          <button class="trace" onclick="runEmergent(false)">🎸 启动可见浏览器自主 Solo（录视频）</button>
-          <button onclick="runEmergent(true)">⚡ 后台静默涌现探索</button>
-          <button style="color:#dc2626;border-color:#fca5a5;" onclick="stopJob()">⏹ 紧急停止</button>
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">近期测试批次质量明细</h2>
+            <span class="mono" id="anaRunsSub">最近 10 批</span>
+          </div>
+          <div id="anaRunsTable"></div>
         </div>
       </div>
-    </div>
 
-    <div class="card">
-      <h2>
-        <span>0-Token 确定性回放用例库</span>
-        <button onclick="refreshAll()">刷新</button>
-      </h2>
-      <div class="toolbar">
-        <span style="font-size:12.5px;color:#475569;">回放间隔：</span>
-        <select id="slowMs">
-          <option value="1100">慢速演示 (1.1s/步)</option>
-          <option value="600" selected>标准观看 (0.6s/步)</option>
-          <option value="200">快速回归 (0.2s/步)</option>
-        </select>
+      <div class="workspace-grid" id="workspaceGrid">
+        <!-- Left Column: Cases + Jobs -->
+        <section id="colLeft">
+          <!-- 0-TOKEN REPLAY CASES (COMPACT) -->
+          <div class="card" id="cardCases">
+            <div class="card-head">
+              <h2 class="card-title">0-Token 回放用例</h2>
+              <div class="btns">
+                <select id="slowMs" style="padding:4px 8px;font-size:12px;">
+                  <option value="1100">慢速 (1.1s)</option>
+                  <option value="600" selected>标准 (0.6s)</option>
+                  <option value="200">极速 (0.2s)</option>
+                </select>
+                <button onclick="refreshAll()" style="padding:4px 9px;font-size:12px;">刷新</button>
+              </div>
+            </div>
+            <div id="casesList">加载中...</div>
+          </div>
+
+          <!-- BACKGROUND JOBS & CONSOLE LOG -->
+          <div class="card" id="cardJobs">
+            <div class="card-head">
+              <h2 class="card-title">运行日志</h2>
+              <span id="jobBadge" class="badge b-info">空闲</span>
+            </div>
+            <div id="jobsList" style="margin-bottom:6px;"></div>
+            <details class="log-fold" open>
+              <summary>展开 / 折叠实时日志输出</summary>
+              <pre id="liveLog" class="log">等待任务启动...</pre>
+            </details>
+          </div>
+        </section>
+
+        <!-- Right Column: Issues Pool + Runs -->
+        <section id="colRight">
+          <!-- BUGS / ISSUES POOL (MINIMALIST) -->
+          <div class="card" id="cardBugs">
+            <div class="card-head">
+              <h2 class="card-title">缺陷工单</h2>
+              <div class="btns">
+                <div class="export-menu">
+                  <button onclick="toggleExportMenu(event)">导出工单 ▾</button>
+                  <div class="export-pop" id="globalExportPop">
+                    <a href="/api/bugs/export?fmt=xlsx" download="bugs_report.xlsx">Excel（内嵌实图）</a>
+                    <a href="/api/bugs/export?fmt=csv" download="bugs_report.csv">CSV（含图链接）</a>
+                    <a href="/api/bugs/export?fmt=json" download="bugs_report.json">JSON 原始数据</a>
+                  </div>
+                </div>
+                <button onclick="document.getElementById('fixerPanel').open = !document.getElementById('fixerPanel').open">派单设置</button>
+              </div>
+            </div>
+
+            <details class="adv-fold" id="fixerPanel" style="margin-bottom:10px;">
+              <summary>AI 自动修复派单配置</summary>
+              <div class="adv-fold-body">
+                <div class="btns">
+                  <select id="fixerAgent" onchange="syncFixerCfg()">
+                    <option value="desktop" selected>桌面端 Agent 领单</option>
+                    <option value="claude">Claude Code</option>
+                    <option value="codex">Codex</option>
+                    <option value="dsh">DSH</option>
+                  </select>
+                  <input id="fixerRepo" class="inp" onchange="syncFixerCfg()" value="" style="flex:1;" placeholder="关联代码仓库路径（可选）" />
+                  <button onclick="copyDshDesktopPrompt()">复制领单指令</button>
+                </div>
+              </div>
+            </details>
+
+            <div class="filter-bar">
+              <div class="pill-group" id="bugFilterPills">
+                <button class="pill-btn active" onclick="setBugFilter('ALL', this)">全部</button>
+                <button class="pill-btn" onclick="setBugFilter('OPEN', this)">待处理</button>
+                <button class="pill-btn" onclick="setBugFilter('FIXED', this)">已核销</button>
+                <button class="pill-btn" onclick="setBugFilter('STILL_BROKEN', this)">已打回</button>
+              </div>
+              <input id="bugSearch" class="inp" oninput="BUG_PAGE=1;renderBugs()" style="width:190px;padding:4px 9px;" placeholder="搜索工单..." />
+            </div>
+
+            <div id="bugsList">暂无缺陷工单</div>
+          </div>
+
+          <!-- TEST RUNS & RECORDINGS -->
+          <div class="card" id="cardRuns">
+            <div class="card-head">
+              <h2 class="card-title">录屏与测试批次</h2>
+              <button onclick="refreshAll()" style="padding:4px 9px;font-size:12px;">刷新</button>
+            </div>
+            <div id="runsList">加载中...</div>
+          </div>
+        </section>
       </div>
-      <div id="casesList">加载中...</div>
     </div>
+  </div>
+</div>
 
-    <div class="card" style="margin-top:18px;">
-      <h2>
-        <span>运行中的后台任务</span>
-        <span id="jobBadge" class="badge b-info">空闲</span>
-      </h2>
-      <div id="jobsList" style="margin-bottom:8px;"></div>
-      <details class="log-fold" open>
-        <summary>展开/折叠底层运行日志</summary>
-        <pre id="liveLog" class="log">点击上方任意自主探索或回放用例即可拉起 Unity 游戏或浏览器...</pre>
-      </details>
-    </div>
-  </section>
-
-  <section>
-    <div class="card" style="margin-bottom:18px;border-color:#93c5fd;">
-      <h2>
-        <span>🔁 缺陷闭环工单（自动派单 / 桌面端领单修复 → 自动复测打回）</span>
-        <div class="btns">
-          <button class="trace" onclick="copyDshDesktopPrompt()">📋 复制桌面端接单指令</button>
-          <a href="/api/bugs/export?fmt=csv" download="bugs_report.csv"><button>📥 CSV</button></a>
-          <a href="/api/bugs/export?fmt=json" download="bugs_report.json"><button>📥 JSON</button></a>
-          <button onclick="refreshAll()">刷新</button>
-        </div>
-      </h2>
-      <div class="btns" style="margin-bottom:10px;">
-        <select id="fixerAgent" onchange="syncFixerCfg()">
-          <option value="desktop" selected>桌面端 Agent 主动领单 (/api/bugs/next)</option>
-          <option value="claude">Claude Code (claude -p)</option>
-          <option value="codex">Codex (codex exec)</option>
-          <option value="dsh">DSH (DeepSeek Harness)</option>
-        </select>
-        <input id="fixerRepo" class="inp" onchange="syncFixerCfg()" value="" style="flex:1;" placeholder="代码仓库路径（如你的 Unity 项目 / Mod 源码仓库路径）" />
-      </div>
-      <div id="bugsList" class="meta">暂无待闭环缺陷（运行探索后会自动入池）</div>
-    </div>
-
-    <div class="card">
-      <h2>
-        <span>历史录屏、红框截图与时间轴 / 2D 雷达回放</span>
-        <button onclick="refreshAll()">刷新记录</button>
-      </h2>
-      <div id="runsList">加载中...</div>
-    </div>
-  </section>
-</main>
-
+<!-- Video Player Modal -->
 <div id="videoModal" class="video-modal" onclick="if(event.target===this)closeVideo()">
   <div class="video-modal-bar">
     <span id="videoTitle">录像播放</span>
     <div class="btns">
-      <a id="videoDownloadBtn" href="#" download="qa-replay.mp4"><button>⬇ 下载视频</button></a>
-      <button onclick="enterFullScreen()">⛶ 铺满整屏</button>
-      <button onclick="closeVideo()">✕ 关闭 (ESC)</button>
+      <a id="videoDownloadBtn" href="#" download="qa-replay.mp4"><button>下载 MP4</button></a>
+      <a id="videoDownloadWebmBtn" href="#" download="qa-replay.webm"><button>原版 WebM</button></a>
+      <button onclick="enterFullScreen()">全屏</button>
+      <button onclick="closeVideo()">关闭 (ESC)</button>
     </div>
   </div>
   <video id="modalVideo" controls autoplay playsinline></video>
 </div>
 
-<script>
-let CURRENT_MODE = localStorage.getItem('qa_mode') || 'unity';
+<!-- Screenshot Lightbox Modal -->
+<div id="imgModal" class="video-modal" onclick="if(event.target===this)closeImgModal()">
+  <div class="video-modal-bar">
+    <span id="imgModalTitle">实拍取证截图</span>
+    <div class="btns">
+      <a id="imgModalOpenRaw" href="#" target="_blank"><button>新窗口打开原图</button></a>
+      <button onclick="closeImgModal()">关闭 (ESC)</button>
+    </div>
+  </div>
+  <img id="imgModalEl" class="lightbox-img" src="" alt="evidence" />
+</div>
 
-const DEFAULT_UNITY_PRESETS = [
-  {
-    name: '示例 Unity 项目 (请修改为你的游戏路径)',
-    exe: 'D:\\MyUnityGame\\MyGame.exe',
-    repo: 'D:\\MyUnityGame\\Source',
-    scene: 'MainScene',
-    ports: '18899,18420,18998'
+<script>
+let CURRENT_MODE = localStorage.getItem('qa_mode_web') || 'web';
+let CURRENT_VIEW = 'overview';
+let ALL_BUGS_CACHE = [];
+let ALL_RUNS_CACHE = [];
+let ALL_CASES_CACHE = [];
+let BUG_FILTER = 'ALL';
+let BUG_PAGE = 1;
+let BUG_PAGE_SIZE = 4;
+let RUN_PAGE = 1;
+let RUN_PAGE_SIZE = 5;
+let CASE_PAGE = 1;
+let CASE_PAGE_SIZE = 5;
+
+function escHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function setBugPage(p) { BUG_PAGE = Math.max(1, p); renderBugs(); }
+function setBugPageSize(sz) { BUG_PAGE_SIZE = Number(sz) || 4; BUG_PAGE = 1; renderBugs(); }
+function setRunPage(p) { RUN_PAGE = Math.max(1, p); renderRuns(); }
+function setCasePage(p) { CASE_PAGE = Math.max(1, p); renderCases(); }
+
+function copyTextById(id) {
+  const txt = (document.getElementById(id)?.textContent || '').trim();
+  if (!txt) return;
+  navigator.clipboard.writeText(txt).then(() => alert('已复制，直接粘贴给 Harness 即可开跑！')).catch(() => window.prompt('请手动复制：', txt));
+}
+
+function switchView(view) {
+  CURRENT_VIEW = view;
+  ['navAnalytics','navIssues','navRuns','navCases','navGuide'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('active');
+  });
+  const map = { analytics: 'navAnalytics', issues: 'navIssues', runs: 'navRuns', cases: 'navCases', guide: 'navGuide' };
+  const titles = { analytics: 'QA 效能总览 (KPI)', issues: '缺陷工单池', runs: '录屏与测试批次', cases: '0-Token 回放用例库', guide: '快速开始与使用流程' };
+  const activeNav = document.getElementById(map[view]);
+  if (activeNav) activeNav.classList.add('active');
+  document.getElementById('viewTitle').textContent = titles[view] || 'QA 效能总览 (KPI)';
+
+  const grid = document.getElementById('workspaceGrid');
+  const anaView = document.getElementById('viewAnalytics');
+  const guideView = document.getElementById('viewGuide');
+  const kpiStrip = document.getElementById('kpiStrip');
+  const colL = document.getElementById('colLeft');
+  const colR = document.getElementById('colRight');
+  const cardCases = document.getElementById('cardCases');
+  const cardJobs = document.getElementById('cardJobs');
+  const cardBugs = document.getElementById('cardBugs');
+  const cardRuns = document.getElementById('cardRuns');
+
+  [colL, colR, cardCases, cardJobs, cardBugs, cardRuns, grid, kpiStrip].forEach(el => el && el.classList.remove('hidden-section'));
+  if (anaView) anaView.classList.add('hidden-section');
+  if (guideView) guideView.classList.add('hidden-section');
+  grid.classList.add('single-col');
+
+  if (view === 'analytics') {
+    grid.classList.add('hidden-section');
+    kpiStrip.classList.add('hidden-section');
+    if (anaView) anaView.classList.remove('hidden-section');
+    renderAnalytics();
+    return;
+  } else if (view === 'guide') {
+    grid.classList.add('hidden-section');
+    kpiStrip.classList.add('hidden-section');
+    if (guideView) guideView.classList.remove('hidden-section');
+    return;
+  } else if (view === 'issues') {
+    colL.classList.add('hidden-section');
+    cardRuns.classList.add('hidden-section');
+  } else if (view === 'runs') {
+    colL.classList.add('hidden-section');
+    cardBugs.classList.add('hidden-section');
+  } else if (view === 'cases') {
+    colR.classList.add('hidden-section');
   }
-];
+}
+
+function setBugFilter(f, btn) {
+  BUG_FILTER = f;
+  BUG_PAGE = 1;
+  document.querySelectorAll('#bugFilterPills .pill-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderBugs();
+}
+
+function openImgModal(src, title) {
+  document.getElementById('imgModalTitle').textContent = title || '实拍取证截图';
+  document.getElementById('imgModalEl').src = src;
+  document.getElementById('imgModalOpenRaw').href = src;
+  document.getElementById('imgModal').classList.add('open');
+}
+function closeImgModal() {
+  document.getElementById('imgModal').classList.remove('open');
+  document.getElementById('imgModalEl').removeAttribute('src');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeImgModal(); });
+
+const DEFAULT_UNITY_PRESETS = [];
 
 function switchMode(mode) {
+  if (mode !== 'web' && mode !== 'term') mode = 'web';
   CURRENT_MODE = mode;
-  localStorage.setItem('qa_mode', mode);
-  document.getElementById('panelUnity').style.display = mode === 'unity' ? 'block' : 'none';
+  localStorage.setItem('qa_mode_web', mode);
   document.getElementById('panelWeb').style.display = mode === 'web' ? 'block' : 'none';
-  const tu = document.getElementById('tabUnity');
+  if (document.getElementById('panelTerm')) document.getElementById('panelTerm').style.display = mode === 'term' ? 'block' : 'none';
   const tw = document.getElementById('tabWeb');
-  tu.className = mode === 'unity' ? 'active' : '';
-  tw.className = mode === 'web' ? 'active web-active' : '';
-  if (mode === 'unity' && !document.getElementById('fixerRepo').value.trim()) {
-    syncFixerCfg();
-  }
+  const tt = document.getElementById('tabTerm');
+  if (tw) tw.className = mode === 'web' ? 'active web-active' : '';
+  if (tt) tt.className = mode === 'term' ? 'active web-active' : '';
+  if (CURRENT_VIEW !== 'overview') switchView('overview');
+}
+
+async function runTermJob() {
+  const case_name = document.getElementById('tCaseName').value.trim() || 'term-job';
+  const shell = document.getElementById('tShell').value;
+  const cmd = document.getElementById('tCmd').value.trim();
+  const cwd = document.getElementById('tCwd').value.trim();
+  const stall_seconds = Number(document.getElementById('tStall').value || 60);
+  if (!cmd) { alert('请先输入终端命令'); return; }
+  const res = await api('/api/term/run', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ case_name, shell, cmd, cwd, stall_seconds })
+  });
+  if (!res.ok) alert(res.message);
+  pollJob();
+}
+
+async function runTermCase(file) {
+  const res = await api('/api/term/replay', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ file })
+  });
+  if (!res.ok) alert(res.message);
+  pollJob();
 }
 
 async function api(url, opts) {
@@ -1175,7 +1881,7 @@ function applyUnityPreset() {
 async function runUnityEmergent(headless) {
   const bVal = document.getElementById('uBudget').value || 'steps:12';
   const [bKind, bNum] = bVal.split(':');
-  const [w, h] = (document.getElementById('uRes').value || '1920x1080').split('x').map(Number);
+  const [w, h] = (document.getElementById('uRes').value || '960x540').split('x').map(Number);
   const ports = (document.getElementById('uPorts').value || '18899,18420,18998').split(',').map(x => Number(x.trim()) || 0);
   const res = await api('/api/unity/emergent', {
     method: 'POST',
@@ -1186,8 +1892,8 @@ async function runUnityEmergent(headless) {
       model: document.getElementById('uModel').value.trim(),
       max_steps: bKind === 'steps' ? Number(bNum) : 999,
       duration_minutes: bKind === 'time' ? Number(bNum) : 0,
-      width: w || 1920,
-      height: h || 1080,
+      width: w || 960,
+      height: h || 540,
       timescale: Number(document.getElementById('uScale').value || 1.5),
       emergent_port: ports[0] || 18899,
       dev_port: ports[1] || 18420,
@@ -1287,8 +1993,16 @@ function openVideo(src, title, fname, ext) {
   const modal = document.getElementById('videoModal');
   const v = document.getElementById('modalVideo');
   const dl = document.getElementById('videoDownloadBtn');
+  const dlw = document.getElementById('videoDownloadWebmBtn');
   document.getElementById('videoTitle').textContent = title;
-  if (dl) { dl.href = src; dl.download = (fname || 'qa-replay') + '.' + (ext || 'mp4'); }
+  if (dl) {
+    dl.href = '/api/runs/download-video?run=' + encodeURIComponent(fname || '') + '&fmt=mp4';
+    dl.download = (fname || 'qa-replay') + '.mp4';
+  }
+  if (dlw) {
+    dlw.href = '/api/runs/download-video?run=' + encodeURIComponent(fname || '') + '&fmt=webm';
+    dlw.download = (fname || 'qa-replay') + '.webm';
+  }
   v.src = src;
   modal.classList.add('open');
   v.play().catch(() => {});
@@ -1329,16 +2043,11 @@ function restoreFixerCfg() {
 
 async function copyDshDesktopPrompt() {
   const repo = document.getElementById('fixerRepo').value.trim();
-  const isUnity = CURRENT_MODE === 'unity';
-  const step2 = isUnity
-    ? '2. 领到 Unity 缺陷工单后，先用 read_file 查看工单里的诊断截图（screenshot）和遥测轨迹（trace_path），核实是否为真缺陷（若是重复单/误报，调用 POST http://127.0.0.1:39899/api/bugs/dismiss 标为 DUPLICATE/DISMISSED 并跳过）。确认属实后按 Git 分支规范修改 ModSource 下的 C# 源码，执行 `dotnet build -c Release` 确认 0 errors，并将 DLL 部署到主目录及测试沙盒的 BepInEx\\plugins\\。'
-    : '2. 领到工单后，先核实截图与复现路径，在当前仓库按规范定位并修复该缺陷，构建测试并部署到候选环境。';
-  const step3Target = isUnity ? '自动拉起 Unity 游戏录屏复测验收' : '自动开浏览器验收';
   const prompt = `请你作为本仓库（${repo}）的常驻 QA 闭环修复工程师，循环执行以下流程：
-1. 调用 GET http://127.0.0.1:39899/api/bugs/next?repo=${encodeURIComponent(repo)} 领取下一条待修复工单（如果返回 has_bug=false，等待 15 秒后再查，直到有新工单）。
-${step2}
-3. 修复部署完成后，执行回调通知 QA ${step3Target}：
-   Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:39899/api/bugs/notify-fixed' -ContentType 'application/json; charset=utf-8' -Body (@{id='<工单ID>'; summary='已完成修复并部署'} | ConvertTo-Json)
+1. 调用 GET http://127.0.0.1:39900/api/bugs/next?repo=${encodeURIComponent(repo)} 领取下一条待修复工单（如果返回 has_bug=false，等待 15 秒后再查，直到有新工单）。
+2. 领到工单后，先核实截图与复现路径，在当前仓库按规范定位并修复该缺陷，构建测试并部署到候选环境。
+3. 修复部署完成后，执行回调通知 QA 自动开浏览器验收：
+   Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:39900/api/bugs/notify-fixed' -ContentType 'application/json; charset=utf-8' -Body (@{id='<工单ID>'; summary='已完成修复并部署'} | ConvertTo-Json)
 4. 立刻继续第 1 步领取下一条工单（如果自动验收未通过，工单会自动重新回到 STILL_BROKEN 队列并带上打回原因，你继续修即可）。`;
   try {
     await navigator.clipboard.writeText(prompt);
@@ -1351,16 +2060,10 @@ ${step2}
 async function dispatchFix(id) {
   const fixer = document.getElementById('fixerAgent').value;
   const repo_dir = document.getElementById('fixerRepo').value;
-  const model = CURRENT_MODE === 'unity' ? document.getElementById('uModel').value : document.getElementById('emModel').value;
   const res = await api('/api/bugs/dispatch', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({
-      id, fixer, repo_dir, model,
-      exe: document.getElementById('uExe').value.trim(),
-      username: document.getElementById('emUser').value,
-      password: document.getElementById('emPass').value,
-    })
+    body: JSON.stringify({ id, fixer, repo_dir })
   });
   alert(res.message);
   refreshAll();
@@ -1368,22 +2071,25 @@ async function dispatchFix(id) {
 }
 
 async function verifyBug(id) {
-  const model = CURRENT_MODE === 'unity' ? document.getElementById('uModel').value : document.getElementById('emModel').value;
   const res = await api('/api/bugs/notify-fixed', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({
-      id,
-      summary: '人工触发自动复测',
-      model,
-      exe: document.getElementById('uExe').value.trim(),
-      username: document.getElementById('emUser').value,
-      password: document.getElementById('emPass').value,
-    })
+    body: JSON.stringify({ id, summary: '人工触发自动复测' })
   });
   alert(res.message);
   refreshAll();
   pollJob();
+}
+
+async function deleteBug(id) {
+  if (!confirm(`确定要永久删除工单 ${id} 吗？`)) return;
+  const res = await api('/api/bugs/delete', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ id })
+  });
+  if (!res.ok) alert(res.message);
+  refreshAll();
 }
 
 async function rejectBug(id) {
@@ -1398,76 +2104,438 @@ async function rejectBug(id) {
   refreshAll();
 }
 
+function toggleExportMenu(e) {
+  e.stopPropagation();
+  const pop = document.getElementById('globalExportPop');
+  if (pop) pop.classList.toggle('open');
+}
+document.addEventListener('click', () => {
+  document.querySelectorAll('.export-pop.open').forEach(p => p.classList.remove('open'));
+});
+
+function filterIssuesByRun(runId) {
+  switchView('issues');
+  const inp = document.getElementById('bugSearch');
+  if (inp) inp.value = runId || '';
+  BUG_FILTER = 'ALL';
+  BUG_PAGE = 1;
+  document.querySelectorAll('#bugFilterPills .pill-btn').forEach((b, i) => b.classList.toggle('active', i === 0));
+  renderBugs();
+}
+
+function getRunForBug(b) {
+  const runs = ALL_RUNS_CACHE || [];
+  if (b.run_id) {
+    const exact = runs.find(r => r.id === b.run_id);
+    if (exact) return exact;
+  }
+  const s = String(b.screenshot || b.screenshot_url || '');
+  return runs.find(r => r.id && s.includes(r.id)) || null;
+}
+
+function getBugsForRun(runId) {
+  if (!runId) return [];
+  return (ALL_BUGS_CACHE || []).filter(b =>
+    b.run_id === runId ||
+    String(b.screenshot || '').includes(runId) ||
+    String(b.screenshot_url || '').includes(runId) ||
+    String(b.log_path || '').includes(runId)
+  );
+}
+
+function renderBugs() {
+  const bEl = document.getElementById('bugsList');
+  if (!bEl) return;
+  const kw = (document.getElementById('bugSearch')?.value || '').trim().toLowerCase();
+  const list = ALL_BUGS_CACHE.filter(b => {
+    if (BUG_FILTER !== 'ALL' && b.status !== BUG_FILTER) return false;
+    if (kw && !(`${b.id} ${b.title} ${b.url} ${b.run_id || ''}`).toLowerCase().includes(kw)) return false;
+    return true;
+  });
+  const total = list.length;
+  const totalPages = Math.max(1, Math.ceil(total / BUG_PAGE_SIZE));
+  if (BUG_PAGE > totalPages) BUG_PAGE = totalPages;
+  const start = (BUG_PAGE - 1) * BUG_PAGE_SIZE;
+  const slice = list.slice(start, start + BUG_PAGE_SIZE);
+
+  const cardsHtml = slice.length ? slice.map(b => {
+    const bid = escHtml(b.id);
+    const title = escHtml(b.title);
+    const actual = escHtml((b.actual || '-').slice(0, 120));
+    const status = escHtml(b.status);
+    const shotUrl = b.screenshot_url ? escHtml(b.screenshot_url) : '';
+    const safeTitleJs = String(b.id + ' ' + b.title).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/</g, '&lt;');
+    const matchedRun = getRunForBug(b);
+    let vidBtn = '';
+    if (matchedRun && matchedRun.video) {
+      const mrid = escHtml(matchedRun.id);
+      const isTerm = matchedRun.target_type === 'terminal';
+      const vUrl = isTerm ? `/term-runtime/${escHtml(matchedRun.video)}` : `/runs/${mrid}/${escHtml(matchedRun.video)}`;
+      if ((matchedRun.video_ext || '').toLowerCase() === 'webp') {
+        vidBtn = `<button style="padding:4px 10px;font-size:12px;" onclick="openImgModal('${vUrl}', '${safeTitleJs} · 终端录屏')">看本批录屏</button>`;
+      } else {
+        vidBtn = `<button style="padding:4px 10px;font-size:12px;" onclick="openVideo('${vUrl}', '${safeTitleJs}', '${mrid}', '${escHtml(matchedRun.video_ext || 'mp4')}')">播放本批录屏</button>`;
+      }
+    }
+    return `
+    <div class="row">
+      <div class="row-top">
+        <div class="title" style="flex:1;">${title}</div>
+        <span class="badge ${b.status==='FIXED'?'b-ok':(b.status.startsWith('FIX')||b.status.startsWith('QUEUED')||b.status==='VERIFYING'?'b-info':'b-bug')}">${status}${b.round?(' · R'+b.round):''}</span>
+      </div>
+      <div class="issue-body">
+        ${shotUrl ? `<img class="issue-thumb" src="${shotUrl}" loading="lazy" onclick="openImgModal('${shotUrl}', '${safeTitleJs}')" title="点击查看大图" />` : ''}
+        <div class="issue-detail">
+          <div class="kv-line">${actual}</div>
+          <div class="meta">
+            <span class="mono">${bid}</span>
+            ${matchedRun ? `<span class="mono">${escHtml(matchedRun.id)}</span>` : ''}
+            <span>${escHtml(b.created_at || '')}</span>
+          </div>
+          <div class="btns" style="margin-top:4px;">
+            <button class="primary" style="padding:4px 10px;font-size:12px;" onclick="dispatchFix('${bid}')">派发修复</button>
+            <button style="padding:4px 10px;font-size:12px;" onclick="verifyBug('${bid}')">复测</button>
+            ${vidBtn}
+            ${b.status==='FIXED' ? `<button class="danger" style="padding:4px 10px;font-size:12px;" onclick="rejectBug('${bid}')">打回</button>` : ''}
+            <button class="danger" style="padding:4px 10px;font-size:12px;margin-left:auto;" onclick="deleteBug('${bid}')">删除</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }).join('') : '<div class="meta" style="padding:12px 0;">暂无匹配工单</div>';
+
+  const pagerHtml = total > 0 ? `
+    <div class="pager">
+      <span>共 ${total} 条 · 第 ${BUG_PAGE} / ${totalPages} 页</span>
+      <div class="btns">
+        <select onchange="setBugPageSize(this.value)" style="padding:3px 6px;font-size:12px;">
+          <option value="4" ${BUG_PAGE_SIZE===4?'selected':''}>4 条/页</option>
+          <option value="8" ${BUG_PAGE_SIZE===8?'selected':''}>8 条/页</option>
+          <option value="15" ${BUG_PAGE_SIZE===15?'selected':''}>15 条/页</option>
+        </select>
+        <button onclick="setBugPage(${BUG_PAGE - 1})" ${BUG_PAGE <= 1 ? 'disabled' : ''}>上一页</button>
+        <button onclick="setBugPage(${BUG_PAGE + 1})" ${BUG_PAGE >= totalPages ? 'disabled' : ''}>下一页</button>
+      </div>
+    </div>` : '';
+
+  bEl.innerHTML = cardsHtml + pagerHtml;
+}
+
+function renderCases() {
+  const cEl = document.getElementById('casesList');
+  if (!cEl) return;
+  const total = ALL_CASES_CACHE.length;
+  const totalPages = Math.max(1, Math.ceil(total / CASE_PAGE_SIZE));
+  if (CASE_PAGE > totalPages) CASE_PAGE = totalPages;
+  const slice = ALL_CASES_CACHE.slice((CASE_PAGE - 1) * CASE_PAGE_SIZE, CASE_PAGE * CASE_PAGE_SIZE);
+  const rows = slice.length ? slice.map(c => {
+    const isTerm = c.target_type === 'terminal';
+    return `
+    <div class="case-row">
+      <div style="min-width:0;">
+        <div class="title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(c.name)}</div>
+        <div class="meta" style="margin-top:2px;"><span class="badge ${isTerm?'b-ok':(c.target_type==='unity'?'b-unity':'b-info')}">${isTerm?'Terminal':(c.target_type==='unity'?'Unity':'Web')}</span><span>${c.steps} 步</span><span class="mono">${escHtml(c.file)}</span></div>
+      </div>
+      <div class="btns" style="flex-shrink:0;">
+        ${isTerm
+          ? `<button class="primary" style="padding:4px 10px;font-size:12px;" onclick="runTermCase('${escHtml(c.file)}')">回放</button>`
+          : `<button class="primary" style="padding:4px 10px;font-size:12px;" onclick="runCase('${escHtml(c.file)}', false)">回放</button><button style="padding:4px 9px;font-size:12px;" onclick="runCase('${escHtml(c.file)}', true)">静默</button>`}
+      </div>
+    </div>`;
+  }).join('') : '<div class="meta">暂无用例</div>';
+  const pager = total > CASE_PAGE_SIZE ? `
+    <div class="pager">
+      <span>共 ${total} 条 · 第 ${CASE_PAGE} / ${totalPages} 页</span>
+      <div class="btns">
+        <button onclick="setCasePage(${CASE_PAGE - 1})" ${CASE_PAGE <= 1 ? 'disabled' : ''}>上一页</button>
+        <button onclick="setCasePage(${CASE_PAGE + 1})" ${CASE_PAGE >= totalPages ? 'disabled' : ''}>下一页</button>
+      </div>
+    </div>` : '';
+  cEl.innerHTML = rows + pager;
+}
+
+function renderRuns() {
+  const rEl = document.getElementById('runsList');
+  if (!rEl) return;
+  const total = ALL_RUNS_CACHE.length;
+  const totalPages = Math.max(1, Math.ceil(total / RUN_PAGE_SIZE));
+  if (RUN_PAGE > totalPages) RUN_PAGE = totalPages;
+  const slice = ALL_RUNS_CACHE.slice((RUN_PAGE - 1) * RUN_PAGE_SIZE, RUN_PAGE * RUN_PAGE_SIZE);
+  const rows = slice.length ? slice.map(r => {
+    const rid = escHtml(r.id);
+    const rcase = escHtml(r.case);
+    const isTerm = r.target_type === 'terminal';
+    const basePrefix = isTerm ? '/term-runtime/' : `/runs/${rid}/`;
+    const vidUrl = r.video ? (isTerm ? `/term-runtime/${escHtml(r.video)}` : `/runs/${rid}/${escHtml(r.video)}`) : '';
+    const isWebp = (r.video_ext || '').toLowerCase() === 'webp';
+    const runBugs = getBugsForRun(r.id);
+    const runBugsHtml = runBugs.length ? `<div id="bugs_${rid}" class="run-bugs-box" style="display:none;">
+      ${runBugs.map(b => {
+        const bshot = b.screenshot_url ? escHtml(b.screenshot_url) : '';
+        const btitle = escHtml(b.title);
+        const safeT = String(b.id + ' ' + b.title).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/</g, '&lt;');
+        return `<div class="run-bug-item">
+          ${bshot ? `<img src="${bshot}" loading="lazy" onclick="openImgModal('${bshot}', '${safeT}')" title="点击放大查看工单实拍图" />` : ''}
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong style="font-size:12.5px;color:var(--text);">${btitle}</strong>
+              <span class="badge ${b.status==='FIXED'?'b-ok':'b-bug'}">${escHtml(b.status)}</span>
+            </div>
+            <div class="kv-line" style="margin-top:3px;">${escHtml((b.actual || '-').slice(0, 120))}</div>
+            <div class="meta" style="margin-top:4px;"><span class="mono">${escHtml(b.id)}</span><span>${escHtml(b.created_at || '')}</span></div>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>` : '';
+    return `
+    <div class="row">
+      <div class="row-top">
+        <div>
+          <div class="title">${rcase}</div>
+          <div class="mono" style="margin-top:2px;">${rid}</div>
+        </div>
+        <div class="btns">
+          <span class="badge ${isTerm?'b-ok':(r.target_type==='unity'?'b-unity':'b-info')}">${isTerm?'Terminal':(r.target_type==='unity'?'Unity':'Web')}</span>
+          ${runBugs.length ? `<span class="badge b-bug" style="cursor:pointer;" onclick="togglePreview('${rid}','bugs')">关联工单 ${runBugs.length}</span>` : ''}
+          ${r.fails ? `<span class="badge b-bug">异常 ${r.fails}</span>` : `<span class="badge b-ok">已完成</span>`}
+        </div>
+      </div>
+      <div class="meta">
+        <span>截图取证：${r.shots.length} 张</span>
+        <span>${isTerm ? ('执行命令：' + (r.steps_done || 0) + ' 条') : (r.has_trace ? '含 Playwright Trace' : '无 Trace')}</span>
+      </div>
+      <div class="btns">
+        ${vidUrl ? (isWebp
+          ? `<button class="primary" onclick="openImgModal('${vidUrl}', '${rcase} · 终端动图录屏')">播放终端录屏</button><a href="${vidUrl}" download="${rid}.webp"><button>下载 WebP</button></a>`
+          : `<button class="primary" onclick="openVideo('${vidUrl}', '${rcase}', '${rid}', '${escHtml(r.video_ext || 'mp4')}')">播放录屏</button><a href="/api/runs/download-video?run=${encodeURIComponent(r.id)}&fmt=mp4" download="${rid}.mp4"><button>下载 MP4</button></a><a href="/api/runs/download-video?run=${encodeURIComponent(r.id)}&fmt=mov" download="${rid}.mov"><button>MOV</button></a>`) : ''}
+        ${runBugs.length ? `<button class="trace" onclick="togglePreview('${rid}','bugs')">展开关联工单与截图 (${runBugs.length})</button><button onclick="filterIssuesByRun('${rid}')">在工单池查看</button>` : ''}
+        ${r.term_log ? `<a href="/term-runtime/${escHtml(r.term_log)}" target="_blank"><button>完整日志</button></a>` : ''}
+        <a href="/api/bugs/export?fmt=xlsx&run=${encodeURIComponent(r.id)}" download="bugs_${rid}.xlsx"><button>本次工单 Excel(含图)${runBugs.length ? ' (' + runBugs.length + ')' : ''}</button></a>
+        <a href="/api/bugs/export?fmt=csv&run=${encodeURIComponent(r.id)}" download="bugs_${rid}.csv"><button>CSV</button></a>
+        <a href="/api/bugs/export?fmt=json&run=${encodeURIComponent(r.id)}" download="bugs_${rid}.json"><button>JSON</button></a>
+        ${r.has_unity_trace ? `<a href="/unity-trace?run=${encodeURIComponent(rid)}" target="_blank"><button class="primary">2D 战术雷达</button></a>` : ''}
+        ${r.has_trace ? `<button class="trace" onclick="openTrace('${rid}')">Playwright 时间轴</button>` : ''}
+        ${r.shots.length ? `<button onclick="togglePreview('${rid}','gal')">全部截图 (${r.shots.length})</button>` : ''}
+        ${r.bug_id ? `<button class="danger" onclick="rejectBug('${escHtml(r.bug_id)}')">误判打回</button>` : ''}
+      </div>
+      ${runBugsHtml}
+      ${r.shots.length ? `<div id="gal_${rid}" style="display:none;"><div class="gallery">${r.shots.map(s => `
+        <a href="${basePrefix}${escHtml(s)}" target="_blank">
+          <img src="${basePrefix}${escHtml(s)}" loading="lazy" />
+          <span>${escHtml(s.split('/').pop())}</span>
+        </a>`).join('')}</div></div>` : ''}
+    </div>`;
+  }).join('') : '<div class="meta">暂无历史记录</div>';
+  const pager = total > RUN_PAGE_SIZE ? `
+    <div class="pager">
+      <span>共 ${total} 条 · 第 ${RUN_PAGE} / ${totalPages} 页</span>
+      <div class="btns">
+        <button onclick="setRunPage(${RUN_PAGE - 1})" ${RUN_PAGE <= 1 ? 'disabled' : ''}>上一页</button>
+        <button onclick="setRunPage(${RUN_PAGE + 1})" ${RUN_PAGE >= totalPages ? 'disabled' : ''}>下一页</button>
+      </div>
+    </div>` : '';
+  rEl.innerHTML = rows + pager;
+}
+
+function renderAnalytics() {
+  const bugs = ALL_BUGS_CACHE || [];
+  const runs = ALL_RUNS_CACHE || [];
+  const totalBugs = bugs.length;
+  const fixedBugs = bugs.filter(b => b.status === 'FIXED').length;
+  const brokenBugs = bugs.filter(b => b.status === 'STILL_BROKEN').length;
+  const openBugs = bugs.filter(b => b.status === 'OPEN' || b.status === 'STILL_BROKEN').length;
+  const verifiedTotal = fixedBugs + brokenBugs;
+  const closeRate = totalBugs ? Math.round((fixedBugs / totalBugs) * 100) : 0;
+  const firstPass = verifiedTotal ? Math.round((bugs.filter(b => b.status === 'FIXED' && (b.round || 0) <= 1).length / verifiedTotal) * 100) : 0;
+  const bounceCnt = bugs.filter(b => b.status === 'STILL_BROKEN' || (b.round || 0) >= 2).length;
+  const bounceRate = verifiedTotal ? Math.round((bounceCnt / verifiedTotal) * 100) : 0;
+  const totalShots = runs.reduce((s, r) => s + ((r.shots && r.shots.length) || 0), 0);
+
+  const kpiEl = document.getElementById('anaKpiStrip');
+  if (kpiEl) {
+    kpiEl.innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">缺陷闭环率 (FIXED / TOTAL)</div>
+        <div class="kpi-val ok">${closeRate}%</div>
+        <div class="kpi-sub">已核销 ${fixedBugs} / 总计 ${totalBugs} 条</div>
+        <div class="kpi-bar ok"><i style="width:${closeRate}%"></i></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">首次盲测通过率</div>
+        <div class="kpi-val">${verifiedTotal ? firstPass + '%' : '—'}</div>
+        <div class="kpi-sub">${verifiedTotal ? ('一轮即过，无假修回炉') : '待进入自动复测阶段'}</div>
+        <div class="kpi-bar"><i style="width:${firstPass}%"></i></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">误判 / 修复打回率</div>
+        <div class="kpi-val ${bounceRate > 20 ? 'danger' : ''}">${verifiedTotal ? bounceRate + '%' : '0%'}</div>
+        <div class="kpi-sub">触发打回重做 ${bounceCnt} 条（上限 3 轮）</div>
+        <div class="kpi-bar danger"><i style="width:${bounceRate}%"></i></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">视觉取证沉淀</div>
+        <div class="kpi-val">${totalShots}</div>
+        <div class="kpi-sub">${runs.length} 个录屏批次 · 待处理 ${openBugs} 条</div>
+        <div class="kpi-bar"><i style="width:100%"></i></div>
+      </div>`;
+  }
+
+  // 1. Severity / Level bars
+  const lvMap = {};
+  bugs.forEach(b => {
+    const k = (b.level || '未分级').trim();
+    lvMap[k] = (lvMap[k] || 0) + 1;
+  });
+  const lvEntries = Object.entries(lvMap).sort((a, b) => b[1] - a[1]);
+  const colors = ['#dc2626', '#d97706', '#2563eb', '#0d9488', '#64748b'];
+  const lvTotalEl = document.getElementById('anaLevelTotal');
+  if (lvTotalEl) lvTotalEl.textContent = `${totalBugs} 条工单`;
+  const lvEl = document.getElementById('anaLevelBars');
+  if (lvEl) {
+    lvEl.innerHTML = lvEntries.length ? lvEntries.map(([k, v], i) => {
+      const pct = totalBugs ? Math.round((v / totalBugs) * 100) : 0;
+      return `<div class="bar-row">
+        <span class="bar-label" title="${escHtml(k)}">${escHtml(k)}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${colors[i % colors.length]};"></div></div>
+        <span class="bar-num">${v} (${pct}%)</span>
+      </div>`;
+    }).join('') : '<div class="meta">暂无分级数据</div>';
+  }
+
+  // 2. Platform coverage SVG donut
+  const plat = { web: 0, terminal: 0 };
+  runs.forEach(r => { const t = r.target_type === 'terminal' ? 'terminal' : 'web'; plat[t] = (plat[t] || 0) + 1; });
+  const rTotal = runs.length || 1;
+  const segs = [
+    { name: 'Web 浏览器', count: plat.web, color: '#2563eb' },
+    { name: '终端托管 (Terminal)', count: plat.terminal, color: '#16a34a' },
+  ];
+  const C = 2 * Math.PI * 44;
+  let offset = 0;
+  const circles = segs.map(s => {
+    const len = (s.count / rTotal) * C;
+    const html = s.count > 0 ? `<circle cx="60" cy="60" r="44" fill="none" stroke="${s.color}" stroke-width="14" stroke-dasharray="${len.toFixed(1)} ${(C - len).toFixed(1)}" stroke-dashoffset="${(-offset).toFixed(1)}" transform="rotate(-90 60 60)"/>` : '';
+    offset += len;
+    return html;
+  }).join('');
+  const ptEl = document.getElementById('anaPlatTotal');
+  if (ptEl) ptEl.textContent = `${runs.length} 批次`;
+  const donutEl = document.getElementById('anaPlatDonut');
+  if (donutEl) {
+    donutEl.innerHTML = `<div class="donut-wrap">
+      <svg width="120" height="120" viewBox="0 0 120 120">
+        <circle cx="60" cy="60" r="44" fill="none" stroke="#f1f5f9" stroke-width="14"/>
+        ${circles}
+        <text x="60" y="57" text-anchor="middle" font-size="18" font-weight="700" fill="#0f172a">${runs.length}</text>
+        <text x="60" y="73" text-anchor="middle" font-size="10.5" fill="#64748b">总批次</text>
+      </svg>
+      <div class="legend-list">
+        ${segs.map(s => {
+          const pct = runs.length ? Math.round((s.count / runs.length) * 100) : 0;
+          return `<div class="legend-item">
+            <span class="legend-left"><i class="dot" style="background:${s.color};"></i>${s.name}</span>
+            <strong>${s.count} 批 (${pct}%)</strong>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+  }
+
+  // 3. Last 7 days trend SVG bar chart
+  const days = [];
+  const now = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now.getTime() - i * 86400000);
+    const key = d.toISOString().slice(0, 10);
+    days.push({ key, label: key.slice(5), found: 0, fixed: 0 });
+  }
+  bugs.forEach(b => {
+    const dayKey = String(b.created_at || '').slice(0, 10);
+    const slot = days.find(d => d.key === dayKey);
+    if (slot) {
+      slot.found += 1;
+      if (b.status === 'FIXED') slot.fixed += 1;
+    }
+  });
+  const maxV = Math.max(1, ...days.map(d => Math.max(d.found, d.fixed)));
+  const trendEl = document.getElementById('anaTrendChart');
+  if (trendEl) {
+    trendEl.innerHTML = `<div style="display:grid;grid-template-columns:repeat(7,1fr);gap:10px;align-items:end;height:176px;padding:18px 8px 6px;border-bottom:1px solid #e2e8f0;">
+      ${days.map(d => {
+        const h1 = d.found ? Math.max(8, Math.round((d.found / maxV) * 116)) : 0;
+        const h2 = d.fixed ? Math.max(8, Math.round((d.fixed / maxV) * 116)) : 0;
+        return `<div style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;">
+          <div style="display:flex;align-items:flex-end;gap:5px;height:126px;">
+            <div style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;">
+              ${d.found ? `<span style="font-size:11px;font-weight:600;color:#1e293b;margin-bottom:3px;">${d.found}</span>` : ''}
+              <div style="width:18px;height:${h1}px;background:#2563eb;border-radius:4px 4px 0 0;"></div>
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;">
+              ${d.fixed ? `<span style="font-size:11px;font-weight:600;color:#15803d;margin-bottom:3px;">${d.fixed}</span>` : ''}
+              <div style="width:18px;height:${h2}px;background:#16a34a;border-radius:4px 4px 0 0;"></div>
+            </div>
+          </div>
+          <span style="font-size:11.5px;color:#64748b;margin-top:8px;">${d.label}</span>
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  // 4. Recent runs quality table
+  const tblEl = document.getElementById('anaRunsTable');
+  if (tblEl) {
+    tblEl.innerHTML = runs.length ? `<table class="ent-table">
+      <thead><tr><th>测试批次</th><th>端侧</th><th>步骤/命令</th><th>截图取证</th><th>关联工单</th><th>状态</th></tr></thead>
+      <tbody>${runs.slice(0, 10).map(r => `<tr>
+        <td><div style="font-weight:600;">${escHtml(r.case)}</div><div class="mono">${escHtml(r.id)}</div></td>
+        <td><span class="badge ${r.target_type==='terminal'?'b-ok':(r.target_type==='unity'?'b-unity':'b-info')}">${r.target_type==='terminal'?'Terminal':(r.target_type==='unity'?'Unity':'Web')}</span></td>
+        <td>${r.steps_done || 0}</td>
+        <td>${(r.shots && r.shots.length) || 0} 张</td>
+        <td>${r.run_bugs_count || 0} 条</td>
+        <td>${r.fails ? '<span class="badge b-bug">存在异常</span>' : '<span class="badge b-ok">正常</span>'}</td>
+      </tr>`).join('')}</tbody>
+    </table>` : '<div class="meta">暂无测试批次</div>';
+  }
+}
+
+async function refreshStorageBadge() {
+  try {
+    const s = await api('/api/storage');
+    const btn = document.getElementById('storageBtn');
+    if (btn) {
+      btn.textContent = s.reclaimable_mb > 10 ? `存储 ${s.total_mb}MB (可清 ${s.reclaimable_mb}MB)` : `存储 ${s.total_mb}MB`;
+      btn.style.borderColor = s.total_mb > 500 ? '#f87171' : '';
+      btn.style.color = s.total_mb > 500 ? '#dc2626' : '';
+    }
+  } catch {}
+}
+
+async function runStorageCleanup() {
+  if (!confirm('将保留所有缺陷工单截图与 MP4 录屏，自动清理超大 trace.zip、重复 WebM 与冗余过程截图。是否立即清理？')) return;
+  const res = await api('/api/storage/cleanup', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+  alert(`已释放 ${res.freed_mb} MB（删除 ${res.removed_files} 个冗余文件），当前占用 ${res.after.total_mb} MB。`);
+  refreshAll();
+}
+
 async function refreshAll() {
   const [cases, runs, bugs] = await Promise.all([api('/api/cases'), api('/api/runs'), api('/api/bugs')]);
-  const bEl = document.getElementById('bugsList');
-  if (bEl) {
-    bEl.innerHTML = bugs.length ? bugs.slice(0, 15).map(b => `
-      <div class="row">
-        <div class="row-top">
-          <div class="title">${b.target_type === 'unity' ? '🎮' : '🌐'} [${b.id}] ${b.title}</div>
-          <span class="badge ${b.status==='FIXED'?'b-ok':(b.status.startsWith('FIX')||b.status.startsWith('QUEUED')||b.status==='VERIFYING'?'b-info':'b-bug')}">${b.status}${b.round?(' · R'+b.round):''}</span>
-        </div>
-        <div class="meta"><span>入口：${b.url || '-'}</span><span>实测：${(b.actual||'').slice(0,90)}</span></div>
-        ${(b.history && b.history.length) ? `<div class="meta" style="color:#334155;">最新进展：${b.history[b.history.length-1]}</div>` : ''}
-        <div class="btns">
-          <button class="primary" onclick="dispatchFix('${b.id}')">🤖 一键派给 AI 修复</button>
-          <button class="trace" onclick="verifyBug('${b.id}')">🔍 立即自动验收</button>
-          ${b.status==='FIXED' ? `<button style="color:#dc2626;border-color:#fca5a5;" onclick="rejectBug('${b.id}')">❌ 误判打回</button>` : ''}
-        </div>
-      </div>
-    `).join('') : '<div class="meta">暂无待闭环缺陷（运行探索后会自动入池）</div>';
-  }
-  const cEl = document.getElementById('casesList');
-  cEl.innerHTML = cases.length ? cases.map(c => `
-    <div class="row">
-      <div class="row-top">
-        <div class="title">${c.name}</div>
-        <div class="btns">
-          <span class="badge ${c.target_type==='unity'?'b-unity':'b-info'}">${c.target_type==='unity'?'🎮 Unity':'🌐 Web'}</span>
-          ${c.has_teardown ? '<span class="badge b-ok">自动清理</span>' : ''}
-        </div>
-      </div>
-      <div class="meta">
-        <span>文件：${c.file}</span>
-        <span>步骤：${c.steps} 步</span>
-      </div>
-      <div class="btns">
-        <button class="primary" onclick="runCase('${c.file}', false)">▶ 实时回放（可见窗口录屏）</button>
-        <button onclick="runCase('${c.file}', true)">⚡ 后台不抢焦点回归</button>
-      </div>
-    </div>
-  `).join('') : '<div class="meta">暂无用例</div>';
-
-  const rEl = document.getElementById('runsList');
-  rEl.innerHTML = runs.length ? runs.map(r => `
-    <div class="row">
-      <div class="row-top">
-        <div class="title">${r.case}</div>
-        <div>
-          <span class="badge ${r.target_type==='unity'?'b-unity':'b-info'}">${r.target_type==='unity'?'Unity':'Web'}</span>
-          ${r.bugs_hit ? `<span class="badge b-bug">复现缺陷 ${r.bugs_hit}</span>` : ''}
-          ${r.fails ? `<span class="badge b-bug">失败 ${r.fails}</span>` : `<span class="badge b-ok">正常</span>`}
-        </div>
-      </div>
-      <div class="meta">
-        <span>批次：${r.id}</span>
-        <span>截图：${r.shots.length} 张</span>
-      </div>
-      <div class="btns">
-        ${r.video ? `<button class="primary" onclick="openVideo('/runs/${r.id}/${r.video}', '${r.case.replace(/'/g, '')}', '${r.id}', '${r.video_ext || 'mp4'}')">📹 播放带批注游戏/网页录屏</button><a href="/runs/${r.id}/${r.video}" download="${r.id}.${r.video_ext || 'mp4'}"><button>⬇ 下载视频</button></a>` : ''}
-        ${r.has_unity_trace ? `<a href="/unity-trace?run=${encodeURIComponent(r.id)}" target="_blank"><button class="trace">🎯 打开 2D 战术雷达回放</button></a>` : ''}
-        ${r.has_trace ? `<button class="trace" onclick="openTrace('${r.id}')">🎬 打开 Playwright 时间轴</button>` : ''}
-        ${r.shots.length ? `<button onclick="togglePreview('${r.id}','gal')">🖼 查看诊断截图 (${r.shots.length})</button>` : ''}
-        ${r.bug_id ? `<button style="color:#dc2626;border-color:#fca5a5;" onclick="rejectBug('${r.bug_id}')">❌ 误判打回 (${r.bug_id})</button>` : ''}
-      </div>
-      ${r.shots.length ? `<div id="gal_${r.id}" style="display:none;"><div class="gallery">${r.shots.map(s => `
-        <a href="/runs/${r.id}/${s}" target="_blank">
-          <img src="/runs/${r.id}/${s}" loading="lazy" />
-          <span>${s}</span>
-        </a>`).join('')}</div></div>` : ''}
-    </div>
-  `).join('') : '<div class="meta">暂无历史记录</div>';
+  ALL_BUGS_CACHE = bugs || [];
+  ALL_RUNS_CACHE = runs || [];
+  ALL_CASES_CACHE = cases || [];
+  const openCnt = ALL_BUGS_CACHE.filter(b => b.status === 'OPEN' || b.status === 'STILL_BROKEN').length;
+  const fixedCnt = ALL_BUGS_CACHE.filter(b => b.status === 'FIXED').length;
+  if (document.getElementById('kpiOpen')) document.getElementById('kpiOpen').textContent = openCnt;
+  if (document.getElementById('kpiFixed')) document.getElementById('kpiFixed').textContent = fixedCnt;
+  if (document.getElementById('kpiRuns')) document.getElementById('kpiRuns').textContent = runs.length;
+  if (document.getElementById('kpiCases')) document.getElementById('kpiCases').textContent = cases.length;
+  if (document.getElementById('navCntBugs')) document.getElementById('navCntBugs').textContent = ALL_BUGS_CACHE.length;
+  if (document.getElementById('navCntRuns')) document.getElementById('navCntRuns').textContent = runs.length;
+  if (document.getElementById('navCntCases')) document.getElementById('navCntCases').textContent = cases.length;
+  renderBugs();
+  renderCases();
+  renderRuns();
+  if (CURRENT_VIEW === 'analytics') renderAnalytics();
+  refreshStorageBadge();
 }
 
 async function updateSlotCount() {
@@ -1524,16 +2592,252 @@ async function pollJob() {
   prevRunning = runningJobs.length;
 }
 
-renderUnityPresets();
-renderPresets();
 restoreFixerCfg();
-switchMode(CURRENT_MODE);
+switchView('analytics');
 refreshAll();
 setInterval(pollJob, 1500);
 </script>
 </body>
 </html>
 """
+
+
+def _ensure_video_format(run_id: str, fmt: str = "mp4") -> Path | None:
+    fmt = (fmt or "mp4").lower().strip(".")
+    if fmt not in ("mp4", "webm", "mov", "gif"):
+        fmt = "mp4"
+    vid_dir = (RUNS_DIR / run_id / "video").resolve()
+    if not str(vid_dir).startswith(str(RUNS_DIR.resolve())) or not vid_dir.exists():
+        return None
+    existing = sorted(vid_dir.glob(f"*.{fmt}"))
+    if existing:
+        return existing[0]
+    sources = sorted(list(vid_dir.glob("*.mp4")) + list(vid_dir.glob("*.webm")))
+    if not sources:
+        return None
+    src = sources[0]
+    if src.suffix.lower().lstrip(".") == fmt:
+        return src
+    import imageio_ffmpeg
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    out_path = vid_dir / f"{src.stem}.{fmt}"
+    tmp_path = vid_dir / f"{src.stem}.tmp.{fmt}"
+    if fmt in ("mp4", "mov"):
+        cmd = [
+            ffmpeg_exe, "-y", "-i", str(src),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-an", str(tmp_path),
+        ]
+    elif fmt == "gif":
+        cmd = [
+            ffmpeg_exe, "-y", "-i", str(src),
+            "-vf", "fps=6,scale=960:-1:flags=lanczos",
+            str(tmp_path),
+        ]
+    else:
+        cmd = [ffmpeg_exe, "-y", "-i", str(src), str(tmp_path)]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0 or not tmp_path.exists():
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        return None
+    tmp_path.replace(out_path)
+    return out_path
+
+
+def _screenshot_to_rel_url(shot: str) -> str:
+    if not shot:
+        return ""
+    s = str(shot).strip()
+    if s.startswith("http://") or s.startswith("https://") or s.startswith("/runs/"):
+        return s
+    try:
+        p = Path(s).resolve()
+        runs_root = RUNS_DIR.resolve()
+        if str(p).lower().startswith(str(runs_root).lower()):
+            rel = p.relative_to(runs_root).as_posix()
+            return f"/runs/{rel}"
+        term_root = TERM_RUNTIME_DIR.resolve()
+        if str(p).lower().startswith(str(term_root).lower()):
+            rel = p.relative_to(term_root).as_posix()
+            return f"/term-runtime/{rel}"
+    except Exception:
+        pass
+    parts = Path(s.replace("\\", "/")).parts
+    if "runs" in parts:
+        idx = parts.index("runs")
+        if idx + 1 < len(parts):
+            return "/runs/" + "/".join(parts[idx + 1:])
+    return ""
+
+
+def _screenshot_to_http_url(shot: str, host: str = "127.0.0.1:39900") -> str:
+    rel = _screenshot_to_rel_url(shot)
+    if not rel:
+        return ""
+    if rel.startswith("http://") or rel.startswith("https://"):
+        return rel
+    return f"http://{host}{rel}"
+
+
+def _build_bugs_xlsx(items: list, host: str) -> bytes:
+    import io
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from PIL import Image as PILImage
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "缺陷工单"
+    headers = ["编号", "测试批次", "状态", "级别", "标题", "入口/场景", "预期效果", "实际现象", "改进建议", "截图链接", "实拍截图", "创建时间"]
+    ws.append(headers)
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 24
+
+    widths = [20, 34, 10, 14, 34, 42, 32, 36, 32, 42, 44, 18]
+    for i, w in enumerate(widths, 1):
+        col_letter = ws.cell(row=1, column=i).column_letter
+        ws.column_dimensions[col_letter].width = w
+
+    tmp_imgs = []
+    for row_idx, b in enumerate(items, start=2):
+        shot_raw = b.get("screenshot", "")
+        shot_url = _screenshot_to_http_url(shot_raw, host)
+        ws.append([
+            b.get("id", ""),
+            b.get("run_id", ""),
+            b.get("status", ""),
+            b.get("level", ""),
+            b.get("title", ""),
+            b.get("url", ""),
+            b.get("expected", ""),
+            b.get("actual", ""),
+            b.get("fix_idea", ""),
+            shot_url,
+            "",
+            b.get("created_at", ""),
+        ])
+        for c in range(1, len(headers) + 1):
+            ws.cell(row=row_idx, column=c).alignment = Alignment(wrap_text=True, vertical="top")
+        if shot_url:
+            link_cell = ws.cell(row=row_idx, column=10)
+            link_cell.hyperlink = shot_url
+            link_cell.font = Font(color="2563EB", underline="single")
+        shot_path = Path(shot_raw) if shot_raw else None
+        if shot_path and shot_path.is_file():
+            try:
+                im = PILImage.open(shot_path)
+                im.thumbnail((300, 190))
+                bio = io.BytesIO()
+                im.save(bio, format="PNG")
+                bio.seek(0)
+                tmp_imgs.append(bio)
+                xl_img = XLImage(bio)
+                ws.add_image(xl_img, f"K{row_idx}")
+                ws.row_dimensions[row_idx].height = max(145, int(im.height * 0.78) + 8)
+            except Exception:
+                ws.row_dimensions[row_idx].height = 48
+        else:
+            ws.row_dimensions[row_idx].height = 48
+
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    return out_buf.getvalue()
+
+
+def _protected_screenshots() -> set[str]:
+    protected = set()
+    for b in load_all_bugs_merged():
+        s = str(b.get("screenshot", "")).strip()
+        if s:
+            try:
+                protected.add(str(Path(s).resolve()).lower())
+            except Exception:
+                pass
+    return protected
+
+
+def get_storage_stats() -> dict:
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    protected = _protected_screenshots()
+    total_b = trace_b = webm_dup_b = step_png_b = video_b = 0
+    runs = sorted([d for d in RUNS_DIR.iterdir() if d.is_dir()], key=lambda x: x.stat().st_mtime, reverse=True)
+    for d in runs:
+        has_mp4 = bool(list((d / "video").glob("*.mp4"))) if (d / "video").exists() else False
+        for f in d.rglob("*"):
+            if not f.is_file():
+                continue
+            sz = f.stat().st_size
+            total_b += sz
+            name_l = f.name.lower()
+            if name_l == "trace.zip":
+                trace_b += sz
+            elif f.suffix.lower() in (".mp4", ".webm", ".mov"):
+                video_b += sz
+                if f.suffix.lower() == ".webm" and has_mp4:
+                    webm_dup_b += sz
+            elif f.suffix.lower() == ".png" and name_l.startswith("step_") and str(f.resolve()).lower() not in protected:
+                step_png_b += sz
+    reclaim_b = trace_b + webm_dup_b + step_png_b
+    return {
+        "total_mb": round(total_b / 1048576, 1),
+        "trace_mb": round(trace_b / 1048576, 1),
+        "video_mb": round(video_b / 1048576, 1),
+        "reclaimable_mb": round(reclaim_b / 1048576, 1),
+        "runs_count": len(runs),
+    }
+
+
+def cleanup_storage(keep_runs: int = 8) -> dict:
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    protected = _protected_screenshots()
+    freed = 0
+    removed_files = 0
+    runs = sorted([d for d in RUNS_DIR.iterdir() if d.is_dir()], key=lambda x: x.stat().st_mtime, reverse=True)
+    for idx, d in enumerate(runs):
+        vid_dir = d / "video"
+        has_mp4 = bool(list(vid_dir.glob("*.mp4"))) if vid_dir.exists() else False
+        # 1. Remove bloated trace.zip (100-500 MB each)
+        tr = d / "trace.zip"
+        if tr.is_file():
+            freed += tr.stat().st_size
+            tr.unlink(missing_ok=True)
+            removed_files += 1
+        # 2. Remove redundant .webm if .mp4 already exists
+        if has_mp4 and vid_dir.exists():
+            for wm in vid_dir.glob("*.webm"):
+                freed += wm.stat().st_size
+                wm.unlink(missing_ok=True)
+                removed_files += 1
+        # 3. Remove routine step_*.png & latest.png not referenced by any bug ticket
+        for png in d.glob("*.png"):
+            nl = png.name.lower()
+            if (nl.startswith("step_") or nl == "latest.png") and str(png.resolve()).lower() not in protected:
+                freed += png.stat().st_size
+                png.unlink(missing_ok=True)
+                removed_files += 1
+        # 4. For old runs beyond keep_runs, remove videos too (keep protected bug screenshots)
+        if idx >= keep_runs and vid_dir.exists():
+            for vf in vid_dir.glob("*"):
+                if vf.is_file():
+                    freed += vf.stat().st_size
+                    vf.unlink(missing_ok=True)
+                    removed_files += 1
+    stats = get_storage_stats()
+    return {
+        "ok": True,
+        "freed_mb": round(freed / 1048576, 1),
+        "removed_files": removed_files,
+        "after": stats,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1606,6 +2910,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+        elif p in ("/favicon.svg", "/favicon.ico"):
+            raw = FAVICON_SVG.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
         elif p == "/unity-trace":
             if UNITY_TRACE_HTML.exists():
                 raw = UNITY_TRACE_HTML.read_bytes()
@@ -1620,8 +2932,37 @@ class Handler(BaseHTTPRequestHandler):
             self._json(list_cases())
         elif p == "/api/runs":
             self._json(list_runs())
+        elif p == "/api/storage":
+            self._json(get_storage_stats())
+        elif p == "/api/runs/download-video":
+            qs = urllib.parse.parse_qs(parsed.query)
+            run_id = (qs.get("run") or [""])[0].strip()
+            fmt = (qs.get("fmt") or ["mp4"])[0].strip().lower()
+            target = _ensure_video_format(run_id, fmt)
+            if not target or not target.exists():
+                self.send_error(404, "Video not found or conversion failed")
+                return
+            ctype_map = {"mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm", "gif": "image/gif"}
+            data_size = target.stat().st_size
+            self.send_response(200)
+            self.send_header("Content-Type", ctype_map.get(fmt, "application/octet-stream"))
+            self.send_header("Content-Disposition", f'attachment; filename="{run_id}.{fmt}"')
+            self.send_header("Content-Length", str(data_size))
+            self.end_headers()
+            with target.open("rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
         elif p == "/api/bugs":
-            self._json(load_bugs())
+            host = self.headers.get("Host") or "127.0.0.1:39900"
+            enriched = []
+            for b in load_all_bugs_merged():
+                item = dict(b)
+                item["screenshot_url"] = _screenshot_to_http_url(b.get("screenshot", ""), host)
+                enriched.append(item)
+            self._json(enriched)
         elif p == "/api/unity/slots":
             self._json(UNITY_POOL.list_slots())
         elif p == "/api/bugs/next":
@@ -1635,19 +2976,40 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({
                     "has_bug": True,
                     "bug": picked,
-                    "notify_fixed_url": "http://127.0.0.1:39899/api/bugs/notify-fixed",
-                    "dismiss_url": "http://127.0.0.1:39899/api/bugs/dismiss",
+                    "notify_fixed_url": "http://127.0.0.1:39900/api/bugs/notify-fixed",
+                    "dismiss_url": "http://127.0.0.1:39900/api/bugs/dismiss",
                     "notify_body_example": {"id": picked["id"], "summary": "已完成修复并部署"},
                 })
         elif p == "/api/bugs/export":
             qs = urllib.parse.parse_qs(parsed.query)
             fmt = (qs.get("fmt") or ["csv"])[0].lower()
+            run_filter = (qs.get("run") or [""])[0].strip()
+            host = self.headers.get("Host") or "127.0.0.1:39900"
             items = load_bugs()
-            if fmt == "json":
-                raw = json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
+            if run_filter:
+                items = [
+                    b for b in items
+                    if b.get("run_id") == run_filter or (run_filter in str(b.get("screenshot", "")))
+                ]
+            fname_base = f"bugs_{run_filter}" if run_filter else "bugs_report"
+            if fmt == "xlsx":
+                raw = _build_bugs_xlsx(items, host)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname_base}.xlsx"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif fmt == "json":
+                export_items = []
+                for b in items:
+                    row = dict(b)
+                    row["screenshot"] = _screenshot_to_http_url(b.get("screenshot", ""), host) or b.get("screenshot", "")
+                    export_items.append(row)
+                raw = json.dumps(export_items, ensure_ascii=False, indent=2).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Disposition", "attachment; filename=bugs_report.json")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname_base}.json"')
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -1655,17 +3017,18 @@ class Handler(BaseHTTPRequestHandler):
                 import csv, io
                 buf = io.StringIO()
                 w = csv.writer(buf)
-                w.writerow(["编号", "类型", "状态", "级别", "标题", "入口/场景", "判定依据", "预期效果", "实际现象", "改进建议", "轮次", "创建时间"])
+                w.writerow(["编号", "测试批次", "类型", "状态", "级别", "标题", "入口/场景", "判定依据", "预期效果", "实际现象", "改进建议", "证据截图链接", "轮次", "创建时间"])
                 for b in items:
+                    shot_url = _screenshot_to_http_url(b.get("screenshot", ""), host)
                     w.writerow([
-                        b.get("id", ""), b.get("target_type", "web"), b.get("status", ""), b.get("level", ""),
+                        b.get("id", ""), b.get("run_id", run_filter), b.get("target_type", "web"), b.get("status", ""), b.get("level", ""),
                         b.get("title", ""), b.get("url", ""), b.get("source", ""), b.get("expected", ""),
-                        b.get("actual", ""), b.get("fix_idea", ""), b.get("round", 0), b.get("created_at", "")
+                        b.get("actual", ""), b.get("fix_idea", ""), shot_url, b.get("round", 0), b.get("created_at", "")
                     ])
                 raw = ("\ufeff" + buf.getvalue()).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
-                self.send_header("Content-Disposition", "attachment; filename=bugs_report.csv")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname_base}.csv"')
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -1676,6 +3039,13 @@ class Handler(BaseHTTPRequestHandler):
             rel = urllib.parse.unquote(p[len("/runs/"):])
             target = (RUNS_DIR / rel).resolve()
             if not str(target).startswith(str(RUNS_DIR.resolve())) or not target.is_file():
+                self.send_error(404)
+                return
+            self._serve_file_with_range(target)
+        elif p.startswith("/term-runtime/"):
+            rel = urllib.parse.unquote(p[len("/term-runtime/"):])
+            target = (TERM_RUNTIME_DIR / rel).resolve()
+            if not str(target).startswith(str(TERM_RUNTIME_DIR.resolve())) or not target.is_file():
                 self.send_error(404)
                 return
             self._serve_file_with_range(target)
@@ -1707,6 +3077,23 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": ok, "message": msg})
         elif self.path == "/api/unity/emergent":
             ok, msg = start_unity_emergent(body)
+            self._json({"ok": ok, "message": msg})
+        elif self.path == "/api/term/run":
+            ok, msg = start_term_run(
+                body.get("case_name", "deploy-check"),
+                body.get("shell", "powershell"),
+                body.get("cmd", ""),
+                body.get("cwd", ""),
+                int(body.get("stall_seconds", 60)),
+            )
+            self._json({"ok": ok, "message": msg})
+        elif self.path == "/api/term/replay":
+            ok, msg = start_term_replay(body.get("file", ""))
+            self._json({"ok": ok, "message": msg})
+        elif self.path == "/api/storage/cleanup":
+            self._json(cleanup_storage(int(body.get("keep_runs", 8))))
+        elif self.path == "/api/bugs/delete":
+            ok, msg = delete_bug_by_id(body.get("id", ""))
             self._json({"ok": ok, "message": msg})
         elif self.path == "/api/unity/slots":
             if body.get("max_slots"):
@@ -1785,7 +3172,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=39899)
+    ap.add_argument("--port", type=int, default=39900)
     args = ap.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"QA_DASHBOARD_READY http://127.0.0.1:{args.port}", flush=True)
