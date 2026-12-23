@@ -1598,7 +1598,7 @@ HTML_PAGE = r"""<!doctype html>
             <div class="flow-node ok"><strong>5. 一键导出交差</strong><span>Excel(嵌图) + MP4 + 0-Token</span></div>
           </div>
           <div class="prompt-box">
-            <span id="promptMode3">使用 rpt-unity 技能进入「只测不改」QA 轮询值守模式（严禁修改 C# 业务源码）：1) 对当前 Unity 游戏构建包做 1920×1080 实机录屏与 2D 雷达探索，发现卡模/穿墙/战斗判定/报错带实拍截图写入 http://127.0.0.1:39900 工单池；2) 同时持续轮询 GET http://127.0.0.1:39900/api/bugs，一旦发现状态为 VERIFYING 的工单，立即作为独立裁判在独立沙盒槽位复测，凭新实拍截图调用 solo_ctl.py verify 裁决（通过或打回 STILL_BROKEN）。</span>
+            <span id="promptMode3">使用 rpt-unity 技能进入「只测不改」QA 轮询值守模式（严禁修改 C# 业务源码）：1) 对当前 Unity 游戏构建包做 1920×1080 实机录屏与 2D 雷达探索，发现卡模/穿墙/战斗判定/报错带实拍截图写入 http://127.0.0.1:39900 工单池；2) 同时轮询 GET http://127.0.0.1:39900/api/bugs（每 2 分钟一次），一旦发现 VERIFYING 工单，立即作为独立裁判在独立沙盒槽位复测，凭新实拍截图调 solo_ctl.py verify 裁决（通过或打回 STILL_BROKEN）。结束条件（满足任一条即收尾停机并汇报）：① 全部清单测完且本次工单全部进入终态（FIXED/DISMISSED/达 3 轮上限）；② 探索已扫完且连续 15 分钟无新 VERIFYING 回调（防空转）；③ 达到 60 分钟总时长上限或我手动喊停。</span>
             <button onclick="copyTextById('promptMode3')">复制 QA 值守指令</button>
           </div>
           <div class="btns" style="margin-top:10px;">
