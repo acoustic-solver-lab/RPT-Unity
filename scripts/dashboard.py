@@ -723,7 +723,7 @@ def dispatch_bug_to_fixer(bug_id: str, fixer: str, repo_dir: str, extra_feedback
     return True, f"已将 {bug_id} 加入 {fixer} 串行修复队列（{resolved_repo}，第 {bug['round']} 轮，当前排队 {q.qsize()} 个）"
 
 
-def trigger_bug_verify(bug_id: str, fix_summary: str = "", model: str = "", username: str = "", password: str = "", exe: str = ""):
+def trigger_bug_verify(bug_id: str, fix_summary: str = "", model: str = "", username: str = "", password: str = "", exe: str = "", spawn_agent: bool = False):
     items = load_bugs()
     bug = next((b for b in items if b.get("id") == bug_id), None)
     if not bug:
@@ -775,6 +775,10 @@ def trigger_bug_verify(bug_id: str, fix_summary: str = "", model: str = "", user
     use_user = username or vcfg.get("username") or ""
     use_pass = password or vcfg.get("password") or ""
     bug["status"] = "VERIFYING"
+    if not spawn_agent:
+        bug.setdefault("history", []).append(f"收到修复完成通知（{fix_summary or '研发回调'}），已进入 VERIFYING 待验队列，等待独立 QA Harness 复测")
+        save_bugs(items)
+        return True, f"{bug_id} 已进入 VERIFYING 待验队列，等待独立 QA 裁判复测（如需立即拉起内置 browser-use，请传 auto_verify=true）"
     bug.setdefault("history", []).append(f"收到修复完成通知（{fix_summary or '手动触发'}），开始 browser-use 自动复测验收")
     save_bugs(items)
 
@@ -3233,6 +3237,7 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("username", ""),
                 body.get("password", ""),
                 body.get("exe", ""),
+                spawn_agent=bool(body.get("auto_verify", False)),
             )
             self._json({"ok": ok, "message": msg})
         elif self.path == "/api/bugs/dismiss":
