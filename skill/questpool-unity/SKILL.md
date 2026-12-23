@@ -20,7 +20,7 @@ Set these in `.env` or your shell before running:
 - `QUESTPOOL_ENGINE_DIR`: Path to your cloned `questpool-unity` repository (default: auto-resolved two levels above `skill/questpool-unity/`).
 - `QUESTPOOL_UNITY_EXE`: Path to your target Unity game executable (e.g. `D:\MyUnityGame\MyGame.exe`).
 - `QUESTPOOL_REPO_DIR`: Path to your Unity / Mod C# source Git repository.
-- Dashboard URL: `http://127.0.0.1:39899`
+- Dashboard URL: `http://127.0.0.1:39900`
 
 ## Ironclad Anti-Hallucination & Evidence Rules
 
@@ -43,7 +43,7 @@ Set these in `.env` or your shell before running:
 py -3 "<SKILL_DIR>\scripts\solo_ctl.py" ensure-dashboard --exe "$env:QUESTPOOL_UNITY_EXE"
 ```
 
-This ensures `http://127.0.0.1:39899` is alive and syncs the latest compiled game/mod binaries (`*.dll`) into all idle NTFS-junction sandbox slots (`slot_1..slot_N`).
+This ensures `http://127.0.0.1:39900` is alive and syncs the latest compiled game/mod binaries (`*.dll`) into all idle NTFS-junction sandbox slots (`slot_1..slot_N`).
 
 ---
 
