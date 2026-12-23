@@ -32,7 +32,7 @@ from pathlib import Path
 _AUTO_ENGINE = Path(__file__).resolve().parents[3]
 ENGINE_DIR = Path(os.environ.get("QUESTPOOL_ENGINE_DIR", str(_AUTO_ENGINE)))
 DASHBOARD_PY = ENGINE_DIR / "scripts" / "dashboard.py"
-DASHBOARD_BASE = os.environ.get("QUESTPOOL_DASHBOARD_URL", "http://127.0.0.1:39899").rstrip("/")
+DASHBOARD_BASE = os.environ.get("QUESTPOOL_DASHBOARD_URL", "http://127.0.0.1:39900").rstrip("/")
 DEFAULT_EXE = os.environ.get("QUESTPOOL_UNITY_EXE", "")
 DEFAULT_REPO = os.environ.get("QUESTPOOL_REPO_DIR", "")
 
@@ -73,7 +73,7 @@ def cmd_ensure_dashboard(args):
         if os.name == "nt":
             flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         subprocess.Popen(
-            [sys.executable, str(DASHBOARD_PY), "--port", "39899"],
+            [sys.executable, str(DASHBOARD_PY), "--port", "39900"],
             cwd=str(ENGINE_DIR),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
