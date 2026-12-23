@@ -1581,17 +1581,25 @@ HTML_PAGE = r"""<!doctype html>
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">方式三：只测不改 · 一键交付验收包（Stage / 客户环境验收）</h2>
-              <div class="card-desc">不能改被测平台代码时，跑完验收文档直接导出带真实截图的 Excel、MP4 录屏和 0-Token 回归脚本交差</div>
+              <h2 class="card-title">方式三：QA 轮询值守（只测不改 · 斥候探查 + 裁判验收 · 一键导出验收包）</h2>
+              <div class="card-desc">不改被测平台源码，专门开一个 QA 侧 Harness：一边按文档/探索录屏建单，一边轮询待验工单（VERIFYING）独立盲测验货或打回，随时一键导出带实图 Excel 与 MP4</div>
             </div>
-            <span class="badge b-warn">只测不改</span>
+            <span class="badge b-warn">斥候 + 裁判 · 只测不改</span>
           </div>
           <div class="flow-strip">
-            <div class="flow-node hi"><strong>1. 丢给 Harness 文档</strong><span>按 PDF/用例用 rpt 实测</span></div>
+            <div class="flow-node hi"><strong>1. 启动 QA Harness</strong><span>复制下方值守指令</span></div>
             <span class="flow-arrow">→</span>
-            <div class="flow-node"><strong>2. 自动留证</strong><span>冰蓝 HUD + 红框截图 + MP4</span></div>
+            <div class="flow-node"><strong>2. Scout 斥候探查</strong><span>1920×1080 录屏 + 建单入池</span></div>
             <span class="flow-arrow">→</span>
-            <div class="flow-node ok"><strong>3. 一键导出交差</strong><span>Excel(嵌图) + MP4 + 0-Token</span></div>
+            <div class="flow-node"><strong>3. 轮询待验工单</strong><span>GET /api/bugs 盯 VERIFYING</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node warn"><strong>4. Inquisitor 裁判</strong><span>目标页新图过门禁 / 打回</span></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-node ok"><strong>5. 一键导出交差</strong><span>Excel(嵌图) + MP4 + 0-Token</span></div>
+          </div>
+          <div class="prompt-box">
+            <span id="promptMode3">使用 rpt-unity 技能进入「只测不改」QA 轮询值守模式（严禁修改 C# 业务源码）：1) 对当前 Unity 游戏构建包做 1920×1080 实机录屏与 2D 雷达探索，发现卡模/穿墙/战斗判定/报错带实拍截图写入 http://127.0.0.1:39900 工单池；2) 同时持续轮询 GET http://127.0.0.1:39900/api/bugs，一旦发现状态为 VERIFYING 的工单，立即作为独立裁判在独立沙盒槽位复测，凭新实拍截图调用 solo_ctl.py verify 裁决（通过或打回 STILL_BROKEN）。</span>
+            <button onclick="copyTextById('promptMode3')">复制 QA 值守指令</button>
           </div>
           <div class="btns" style="margin-top:10px;">
             <button class="primary" onclick="switchView('runs')">前往录屏与批次导出</button>
