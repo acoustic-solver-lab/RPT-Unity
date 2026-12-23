@@ -576,6 +576,33 @@ def execute_unity_action(
             outcome = f"cli({cli_url}) -> {str(res or err)[:180]}"
         else:
             outcome = f"cli blocked (must target local bridge): {cli_url}"
+    elif act in ("key", "key_press"):
+        kname = str(decision.get("key") or "")
+        mode = str(decision.get("mode") or "tap")
+        hold = decision.get("hold")
+        params: dict[str, Any] = {"key": kname, "mode": mode}
+        if hold is not None and hold != "":
+            params["hold"] = f"{float(hold):.2f}"
+        replay_step.update(params)
+        res, _ = bridge.action("key", **params)
+        outcome = f"key({kname}, mode={mode}) -> {str(res)[:160]}"
+    elif act in ("mouse_click", "click", "mouse_move", "ui_hit"):
+        params = {}
+        for k in ("x", "y", "px", "py", "origin", "button"):
+            if decision.get(k) is not None and decision.get(k) != "":
+                params[k] = str(decision[k])
+        replay_step.update(params)
+        res, _ = bridge.action(act, **params)
+        outcome = f"{act}({params}) -> {str(res)[:200]}"
+    elif act in ("type_text", "type"):
+        params = {"text": str(decision.get("text") or "")}
+        if decision.get("clear"):
+            params["clear"] = "1"
+        if decision.get("submit"):
+            params["submit"] = "1"
+        replay_step.update(params)
+        res, _ = bridge.action("type_text", **params)
+        outcome = f"type_text({params.get('text','')[:24]}) -> {str(res)[:180]}"
     elif act == "stop":
         bridge.action("stop")
         outcome = "stop"
@@ -711,12 +738,54 @@ def launch_unity_game(args, trace_path: Path) -> subprocess.Popen | None:
         "-screen-fullscreen", "0",
     ]
     si = None
+    prev_hwnd = 0
     if os.name == "nt" and args.headless:
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 4  # SW_SHOWNOACTIVATE: renders in background without stealing focus
+        try:
+            prev_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        except Exception:
+            prev_hwnd = 0
     print(f"[Unity] Launching {exe.name} ({args.width}x{args.height}, {args.timescale}x, ports={args.emergent_port}/{args.dev_port}/{args.cli_port}, bg={args.headless})...", flush=True)
-    return subprocess.Popen(cmd, cwd=str(exe.parent), startupinfo=si)
+    proc = subprocess.Popen(cmd, cwd=str(exe.parent), startupinfo=si)
+    if os.name == "nt" and args.headless:
+        def _demote_no_focus(pid: int, restore_hwnd: int):
+            import time as _t
+            u32 = ctypes.windll.user32
+            GWL_EXSTYLE = -20
+            WS_EX_NOACTIVATE = 0x08000000
+            HWND_BOTTOM = 1
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOACTIVATE = 0x0010
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            deadline = _t.time() + 18.0
+            applied = False
+            while _t.time() < deadline:
+                found = []
+                def _cb(hwnd, _lp):
+                    p = ctypes.c_ulong(0)
+                    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                    if p.value == pid and u32.IsWindowVisible(hwnd):
+                        found.append(hwnd)
+                    return True
+                try:
+                    u32.EnumWindows(WNDENUMPROC(_cb), 0)
+                    for hw in found:
+                        ex = u32.GetWindowLongW(hw, GWL_EXSTYLE)
+                        if not (ex & WS_EX_NOACTIVATE):
+                            u32.SetWindowLongW(hw, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE)
+                        u32.SetWindowPos(hw, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                        if restore_hwnd and u32.GetForegroundWindow() == hw:
+                            u32.SetForegroundWindow(restore_hwnd)
+                        applied = True
+                except Exception:
+                    pass
+                _t.sleep(0.15 if not applied else 0.5)
+        import threading as _threading
+        _threading.Thread(target=_demote_no_focus, args=(proc.pid, prev_hwnd), daemon=True).start()
+    return proc
 
 
 def stop_unity_game(proc: subprocess.Popen | None):
