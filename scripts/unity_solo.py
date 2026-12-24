@@ -164,12 +164,24 @@ class SoloSession:
         return new_errs
 
     def _capture_live_shot(self, tag: str) -> str:
+        """Save a token-friendly 960x540 JPEG in a 3-slot rolling ring (prevents disk bloat and cuts vision tokens ~65%)."""
         self.step_seq += 1
-        p = self.shots_dir / f"{self.step_seq:03d}_{re.sub(r'[^a-zA-Z0-9_-]', '_', tag)}.png"
+        slot = self.step_seq % 3
+        p = self.shots_dir / f"live_{slot}.jpg"
         im = self.recorder.capture_clean_frame()
         if im is not None:
-            im.save(str(p), format="PNG")
-            return str(p)
+            try:
+                from PIL import Image as _PILImage
+                rgb = im.convert("RGB")
+                max_w = int(os.environ.get("RPT_UNITY_PREVIEW_WIDTH", "960"))
+                if rgb.width > max_w:
+                    nh = max(1, int(rgb.height * (max_w / rgb.width)))
+                    rgb = rgb.resize((max_w, nh), _PILImage.Resampling.BILINEAR)
+                rgb.save(str(p), format="JPEG", quality=82, optimize=True)
+                return str(p)
+            except Exception:
+                im.save(str(p.with_suffix(".png")), format="PNG")
+                return str(p.with_suffix(".png"))
         return ""
 
     def get_state(self, pause: bool = False) -> dict[str, Any]:
@@ -327,7 +339,7 @@ class SoloSession:
             fixed = bool(body.get("fixed", False))
             evidence = str(body.get("evidence") or "")
             remaining = str(body.get("remaining_issue") or "")
-            cb_url = str(body.get("callback_url") or (f"http://127.0.0.1:39899/api/bugs/verify-result?id={urllib.parse.quote(bug_id)}" if bug_id else ""))
+            cb_url = str(body.get("callback_url") or (f"http://127.0.0.1:39900/api/bugs/verify-result?id={urllib.parse.quote(bug_id)}" if bug_id else ""))
             title = str(body.get("title") or bug_id or "Unity 自动验收")
 
             evidence_shot = str(body.get("evidence_shot") or "").strip()
