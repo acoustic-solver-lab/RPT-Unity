@@ -2883,7 +2883,7 @@ def get_storage_stats() -> dict:
                 video_b += sz
                 if f.suffix.lower() == ".webm" and has_mp4:
                     webm_dup_b += sz
-            elif f.suffix.lower() == ".png" and name_l.startswith("step_") and str(f.resolve()).lower() not in protected:
+            elif f.suffix.lower() in (".png", ".jpg", ".jpeg") and (name_l.startswith("step_") or name_l.startswith("live_") or re.match(r"^\d{3}_", name_l)) and str(f.resolve()).lower() not in protected:
                 step_png_b += sz
     reclaim_b = trace_b + webm_dup_b + step_png_b
     return {
@@ -2916,12 +2916,14 @@ def cleanup_storage(keep_runs: int = 8) -> dict:
                 freed += wm.stat().st_size
                 wm.unlink(missing_ok=True)
                 removed_files += 1
-        # 3. Remove routine step_*.png & latest.png not referenced by any bug ticket
-        for png in d.glob("*.png"):
-            nl = png.name.lower()
-            if (nl.startswith("step_") or nl == "latest.png") and str(png.resolve()).lower() not in protected:
-                freed += png.stat().st_size
-                png.unlink(missing_ok=True)
+        # 3. Remove routine step_*.png, latest.png, and Unity rolling shots not referenced by any bug ticket
+        for img_f in list(d.glob("*.png")) + list((d / "shots").glob("*") if (d / "shots").exists() else []):
+            if not img_f.is_file():
+                continue
+            nl = img_f.name.lower()
+            if (nl.startswith("step_") or nl == "latest.png" or nl.startswith("live_") or re.match(r"^\d{3}_", nl)) and str(img_f.resolve()).lower() not in protected:
+                freed += img_f.stat().st_size
+                img_f.unlink(missing_ok=True)
                 removed_files += 1
         # 4. For old runs beyond keep_runs, remove videos too (keep protected bug screenshots)
         if idx >= keep_runs and vid_dir.exists():
@@ -3280,11 +3282,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=39900)
     args = ap.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"QA_DASHBOARD_READY http://127.0.0.1:{args.port} (bind {args.host})", flush=True)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"QA_DASHBOARD_READY http://127.0.0.1:{args.port}", flush=True)
     server.serve_forever()
 
 
