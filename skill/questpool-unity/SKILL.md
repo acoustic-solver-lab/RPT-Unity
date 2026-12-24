@@ -32,6 +32,12 @@ Set these in `.env` or your shell before running:
    - Compare the **original `bug_XX.png`** and the **new live screenshot** side-by-side pixel-by-pixel.
    - NEVER pass a visual/3D geometry/UI layout ticket just because an HTTP API returned `ok=true` or looked "slightly better" — if clipping, misalignment, overlap, or truncation remains, return `--fixed false` to bounce it back!
 4. **Never Invent Bridge Endpoints or C# Filenames**: Inspect [references/bridge_protocol.md](./references/bridge_protocol.md) and your actual `Source/` tree.
+5. **Mandatory RPT Ticket Board Submission (NEVER Report Only in Chat)**:
+   - Whenever running RPT-Unity QA (whether discovering a bug OR verifying a user-requested feature/fix), you **MUST** submit a formal ticket onto the RPT-Unity board (`solo_ctl.py bug` or `POST http://127.0.0.1:39900/api/bugs`) and record the independent verification result via `solo_ctl.py verify --bug-id <ID> --fixed <true|false> --evidence-shot <fresh_post_ticket_png>` so the user can inspect every ticket card, before/after evidence screenshot, verdict freeze-frame, and `.mp4` directly on the RPT-Unity Dashboard (`http://127.0.0.1:39900`).
+   - **NEVER** bypass the RPT board by only pasting results in chat — if it isn't on the RPT board, it doesn't count as done! Keep chat replies concise and index the exact ticket IDs (`BUG-...`) + Dashboard link.
+6. **Zero-Focus-Steal In-Engine Virtual Input**:
+   - NEVER call Windows OS focus/input APIs (`SetForegroundWindow`, `SendInput`, `SetCursorPos`, `mouse_event`, `keybd_event`).
+   - ALWAYS drive background Unity slots via `unity_solo.py` (`--headless` default True + `WS_EX_NOACTIVATE`/`HWND_BOTTOM`) and in-engine virtual KB/mouse actions (`key`, `mouse_click`, `mouse_move`, `ui_hit`, `type_text`).
 
 ---
 
